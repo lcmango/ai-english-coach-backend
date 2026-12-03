@@ -10,6 +10,9 @@ class Settings(BaseSettings):
 
     app_name: str = "Popcorn API"
     database_url: SecretStr | None = None
+    auth_code_secret: SecretStr | None = None
+    auth_dev_mode: bool = False
+    auth_cookie_secure: bool = True
 
 
 @lru_cache

@@ -1,11 +1,24 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
+from app.routers.auth import router as auth_router
 
 app = FastAPI(title=get_settings().app_name)
+app.include_router(auth_router)
 
 
 @app.get("/health", tags=["系统"])
 def health() -> dict[str, str]:
     # 这里只检查 API 进程能否响应，数据库接入后可另加就绪检查。
     return {"status": "ok"}
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    if not request.url.path.startswith("/api/v1/auth/"):
+        return await request_validation_exception_handler(request, error)
+    # 认证校验失败时不回显请求内容，避免密码、验证码和联系方式出现在响应里。
+    details = [{key: item[key] for key in ("loc", "type", "msg")} for item in error.errors()]
+    return JSONResponse({"detail": details}, status_code=422, headers={"Cache-Control": "no-store"})

@@ -18,4 +18,34 @@ python -m pip install -r requirements.txt
 
 ## 手动启动本地数据库
 
-启动 Docker 后，在另一个终端执行 `docker compose up -d db`。数据库默认监听本机 5433 端口，配置在 `.env` 中。基础 API 可以独立启动，`DATABASE_URL` 供后续接入数据库的模块使用。
+启动 Docker 后，在另一个终端执行 `docker compose up -d db`。数据库默认监听本机 5433 端口，配置在 `.env` 中。基础 API 可以独立启动，`DATABASE_URL` 用于学员认证和数据库迁移。
+
+## 学员认证
+
+先确认 `.env` 指向允许迁移的数据库，再执行 `.venv/bin/alembic upgrade head`。
+本机联调可设置 `AUTH_DEV_MODE=true`、`AUTH_COOKIE_SECURE=false`，
+并为 `AUTH_CODE_SECRET` 设置单独生成的随机密钥，至少 32 字节。启动后从本机访问。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/v1/auth/code` | 接收 `phone`，本机开发模式返回 `dev_code` |
+| POST | `/api/v1/auth/login` | 接收 `phone` 和 `code`，首次登录自动注册并设置会话 Cookie |
+| GET | `/api/v1/auth/me` | 通过 Cookie 查询当前学员 |
+| POST | `/api/v1/auth/logout` | 撤销当前会话并清除 Cookie |
+
+短信供应商待接入。浏览器使用同源代理调用 API，正式环境启用安全 Cookie。
+
+### 用户名和密码
+
+执行 `.venv/bin/python -m pip install -r requirements.txt` 更新依赖，再对允许迁移的数据库运行 `.venv/bin/alembic upgrade head`。
+
+- `POST /api/v1/auth/register` 接收 `username`、`password` 和必填的 `contact`（邮箱或手机号二选一）。用户名为 3 至 32 位字母、数字或下划线，密码至少 12 位。注册成功后自动登录。
+- `POST /api/v1/auth/password/login` 接收 `identifier` 和 `password`。`identifier` 可用用户名、邮箱或手机号，沿用现有会话 Cookie。本地通过 HTTP 联调时设置 `AUTH_COOKIE_SECURE=false`。
+- `PUT /api/v1/auth/me/contact` 需要登录，接收 `{"kind":"email","value":"student@example.com"}`，也支持 `"kind":"phone"`。新联系方式显示为未验证，供后续人工联系。
+- `GET /api/v1/auth/me` 返回当前账号的用户名、邮箱或手机号，以及联系方式验证状态。退出仍使用 `POST /api/v1/auth/logout`。
+
+密码登录无需短信或邮件服务。原短信接口保留给后续接入。网站表单和试听确认时的联系方式采集需要接入上述接口。
+
+学员资料直接存入 `users`。迁移 `0003_simplify_users` 保留原学员 ID、哈希与已有会话，`0004_drop_empty_legacy_tables` 在确认旧凭据表和联系方式表为空后清理它们。
+
+前端联调参见 [学员认证 API 文档](docs/API_student-auth.md)。
