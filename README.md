@@ -49,3 +49,7 @@ python -m pip install -r requirements.txt
 学员资料直接存入 `users`。迁移 `0003_simplify_users` 保留原学员 ID、哈希与已有会话，`0004_drop_empty_legacy_tables` 在确认旧凭据表和联系方式表为空后清理它们。
 
 前端联调参见 [学员认证 API 文档](docs/API_student-auth.md)。
+
+## 老师与试听预约
+
+老师列表、可约时段、创建预约和回执查询参见 [试听预约 API 文档](docs/API_trial-bookings.md)。文档也说明了老师、排期和上课链接的录入规则。

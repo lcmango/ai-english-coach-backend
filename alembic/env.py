@@ -2,7 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from app.database import database_url
-from app.models.auth import Base
+from app.models import Base, auth, trial, tutor  # noqa: F401  导入模型以注册表结构。
 
 # 迁移与 API 共用连接配置；仅显式执行 alembic 命令时才修改数据库。
 if context.is_offline_mode():

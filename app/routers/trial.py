@@ -1,0 +1,125 @@
+from datetime import timedelta
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from sqlalchemy import select
+
+from app.models.trial import TrialBooking, TrialSlot
+from app.models.tutor import Tutor
+from app.routers.auth import Database, Token, check_origin, require_user
+from app.schemas.trial import CreateTrialBooking, TrialBookingSummary, TrialNeeds, TrialSlotSummary
+from app.schemas.tutor import TutorSummary
+from app.services.auth import now_utc
+
+router = APIRouter(prefix="/api/v1", tags=["试听预约"])
+TRIAL_DURATION = timedelta(minutes=25)
+BOOKING_WINDOW = timedelta(days=21)
+
+
+def slot_summary(slot: TrialSlot) -> TrialSlotSummary:
+    return TrialSlotSummary(id=slot.id, starts_at=slot.starts_at, ends_at=slot.starts_at + TRIAL_DURATION)
+
+
+def booking_summary(booking: TrialBooking, slot: TrialSlot, tutor: Tutor) -> TrialBookingSummary:
+    return TrialBookingSummary(
+        id=booking.id,
+        tutor=TutorSummary.model_validate(tutor),
+        slot=slot_summary(slot),
+        needs=TrialNeeds.model_validate(booking, from_attributes=True),
+        created_at=booking.created_at,
+        meeting_url=slot.meeting_url,
+    )
+
+
+@router.get("/tutors/{tutor_id}/availability", summary="查询老师未来 21 天的可约时段")
+def availability(tutor_id: UUID, db: Database) -> list[TrialSlotSummary]:
+    """公开查询只返回未开始、已开放、未被预约的时段。"""
+    if not db.scalar(select(Tutor.id).where(Tutor.id == tutor_id, Tutor.is_published.is_(True))):
+        raise HTTPException(404, "老师不存在或未上架")
+
+    now = now_utc()
+    occupied = select(TrialBooking.id).where(TrialBooking.slot_id == TrialSlot.id).exists()
+    slots = db.scalars(
+        select(TrialSlot)
+        .where(
+            TrialSlot.tutor_id == tutor_id,
+            TrialSlot.is_open.is_(True),
+            TrialSlot.starts_at > now,
+            TrialSlot.starts_at <= now + BOOKING_WINDOW,
+            ~occupied,
+        )
+        .order_by(TrialSlot.starts_at)
+    )
+    return [slot_summary(slot) for slot in slots]
+
+
+@router.post(
+    "/trial-bookings", status_code=201, summary="创建试听预约",
+    responses={200: {"model": TrialBookingSummary, "description": "本人重复提交，返回原预约"}},
+)
+def create_booking(
+    payload: CreateTrialBooking, request: Request, response: Response, db: Database, token: Token = None,
+) -> TrialBookingSummary:
+    check_origin(request)
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+
+    # 先锁定时段，再查预约。并发请求按顺序处理，唯一约束同时保护数据库的其他写入入口。
+    row = db.execute(
+        select(TrialSlot, Tutor)
+        .join(Tutor, Tutor.id == TrialSlot.tutor_id)
+        .where(TrialSlot.id == payload.slot_id)
+        .with_for_update(of=TrialSlot)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "试听时段不存在")
+    slot, tutor = row
+
+    booking = db.scalar(select(TrialBooking).where(TrialBooking.slot_id == slot.id))
+    if booking is not None and booking.user_id == user_id:
+        response.status_code = 200
+        return booking_summary(booking, slot, tutor)
+
+    if not tutor.is_published:
+        raise HTTPException(404, "试听时段不存在")
+    now = now_utc()
+    if booking is not None or not slot.is_open or not now < slot.starts_at <= now + BOOKING_WINDOW:
+        raise HTTPException(409, "该时段已不可预约，请重新选择")
+
+    booking = TrialBooking(user_id=user_id, slot_id=slot.id, **payload.needs.model_dump())
+    db.add(booking)
+    db.flush()
+    result = booking_summary(booking, slot, tutor)
+    db.commit()
+    return result
+
+
+@router.get("/trial-bookings", summary="查询我的试听预约")
+def my_bookings(response: Response, db: Database, token: Token = None) -> list[TrialBookingSummary]:
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+    rows = db.execute(
+        select(TrialBooking, TrialSlot, Tutor)
+        .join(TrialSlot, TrialSlot.id == TrialBooking.slot_id)
+        .join(Tutor, Tutor.id == TrialSlot.tutor_id)
+        .where(TrialBooking.user_id == user_id)
+        .order_by(TrialBooking.created_at.desc(), TrialBooking.id)
+    )
+    return [booking_summary(booking, slot, tutor) for booking, slot, tutor in rows]
+
+
+@router.get("/trial-bookings/{booking_id}", summary="查询我的试听预约详情")
+def my_booking(
+    booking_id: UUID, response: Response, db: Database, token: Token = None,
+) -> TrialBookingSummary:
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+    row = db.execute(
+        select(TrialBooking, TrialSlot, Tutor)
+        .join(TrialSlot, TrialSlot.id == TrialBooking.slot_id)
+        .join(Tutor, Tutor.id == TrialSlot.tutor_id)
+        .where(TrialBooking.id == booking_id, TrialBooking.user_id == user_id)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "预约不存在")
+    return booking_summary(*row)
