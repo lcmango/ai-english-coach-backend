@@ -26,9 +26,11 @@ class CreateTrialBooking(BaseModel):
 
 class TrialBookingSummary(BaseModel):
     id: UUID
-    status: Literal["confirmed"] = "confirmed"
+    status: Literal["confirmed", "cancelled"]
     tutor: TutorSummary
     slot: TrialSlotSummary
     needs: TrialNeeds
     created_at: datetime
+    cancellation_deadline: datetime = Field(description="最晚自助取消时间，等于开课时间减去 24 小时，含截止时刻")
+    cancelled_at: datetime | None = Field(description="取消时间，未取消时为空")
     meeting_url: str | None

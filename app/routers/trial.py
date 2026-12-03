@@ -14,6 +14,7 @@ from app.services.auth import now_utc
 router = APIRouter(prefix="/api/v1", tags=["试听预约"])
 TRIAL_DURATION = timedelta(minutes=25)
 BOOKING_WINDOW = timedelta(days=21)
+CANCELLATION_NOTICE = timedelta(hours=24)
 
 
 def slot_summary(slot: TrialSlot) -> TrialSlotSummary:
@@ -23,11 +24,14 @@ def slot_summary(slot: TrialSlot) -> TrialSlotSummary:
 def booking_summary(booking: TrialBooking, slot: TrialSlot, tutor: Tutor) -> TrialBookingSummary:
     return TrialBookingSummary(
         id=booking.id,
+        status="confirmed" if booking.cancelled_at is None else "cancelled",
         tutor=TutorSummary.model_validate(tutor),
         slot=slot_summary(slot),
         needs=TrialNeeds.model_validate(booking, from_attributes=True),
         created_at=booking.created_at,
-        meeting_url=slot.meeting_url,
+        cancellation_deadline=slot.starts_at - CANCELLATION_NOTICE,
+        cancelled_at=booking.cancelled_at,
+        meeting_url=slot.meeting_url if booking.cancelled_at is None else None,
     )
 
 
@@ -38,7 +42,9 @@ def availability(tutor_id: UUID, db: Database) -> list[TrialSlotSummary]:
         raise HTTPException(404, "老师不存在或未上架")
 
     now = now_utc()
-    occupied = select(TrialBooking.id).where(TrialBooking.slot_id == TrialSlot.id).exists()
+    occupied = select(TrialBooking.id).where(
+        TrialBooking.slot_id == TrialSlot.id, TrialBooking.cancelled_at.is_(None),
+    ).exists()
     slots = db.scalars(
         select(TrialSlot)
         .where(
@@ -64,7 +70,7 @@ def create_booking(
     user_id = require_user(db, token)
     response.headers["Cache-Control"] = "no-store"
 
-    # 先锁定时段，再查预约。并发请求按顺序处理，唯一约束同时保护数据库的其他写入入口。
+    # 创建和取消都先锁定时段，部分唯一索引同时保护数据库的其他写入入口。
     row = db.execute(
         select(TrialSlot, Tutor)
         .join(Tutor, Tutor.id == TrialSlot.tutor_id)
@@ -75,7 +81,9 @@ def create_booking(
         raise HTTPException(404, "试听时段不存在")
     slot, tutor = row
 
-    booking = db.scalar(select(TrialBooking).where(TrialBooking.slot_id == slot.id))
+    booking = db.scalar(select(TrialBooking).where(
+        TrialBooking.slot_id == slot.id, TrialBooking.cancelled_at.is_(None),
+    ))
     if booking is not None and booking.user_id == user_id:
         response.status_code = 200
         return booking_summary(booking, slot, tutor)
@@ -123,3 +131,38 @@ def my_booking(
     if row is None:
         raise HTTPException(404, "预约不存在")
     return booking_summary(*row)
+
+
+@router.post(
+    "/trial-bookings/{booking_id}/cancel", summary="取消我的试听预约",
+    responses={409: {"description": "已过自助取消截止时间"}},
+)
+def cancel_booking(
+    booking_id: UUID, request: Request, response: Response, db: Database, token: Token = None,
+) -> TrialBookingSummary:
+    """距开课至少 24 小时可自助取消。重复请求返回原取消回执。"""
+    check_origin(request)
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+
+    # 与创建预约使用同一把时段行锁，拿到锁后再读取预约的最新状态。
+    slot = db.scalar(
+        select(TrialSlot)
+        .join(TrialBooking, TrialBooking.slot_id == TrialSlot.id)
+        .where(TrialBooking.id == booking_id, TrialBooking.user_id == user_id)
+        .with_for_update(of=TrialSlot)
+    )
+    if slot is None:
+        raise HTTPException(404, "预约不存在")
+
+    booking = db.get(TrialBooking, booking_id)
+    tutor = db.get(Tutor, slot.tutor_id)
+    if booking.cancelled_at is None:
+        now = now_utc()
+        if now > slot.starts_at - CANCELLATION_NOTICE:
+            raise HTTPException(409, "已过自助取消时间")
+        # 保留预约历史。取消提交后，该预约不再占用时段。
+        booking.cancelled_at = now
+    result = booking_summary(booking, slot, tutor)
+    db.commit()
+    return result
