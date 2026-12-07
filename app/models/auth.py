@@ -9,13 +9,14 @@ from app.models import Base
 
 class User(Base):
     __tablename__ = "users"
-    __table_args__ = {"comment": "学员账号及联系方式"}
+    __table_args__ = {"comment": "用户账号及联系方式"}
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4, comment="学员账号 ID")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="账号创建时间")
 
     # 首版每位学员只有一套密码和一个联系方式。旧短信账号可以暂时没有密码。
     username: Mapped[str | None] = mapped_column(String(32), unique=True, comment="登录用户名，旧短信账号可为空")
+    display_name: Mapped[str | None] = mapped_column(String(100), comment="学员显示名，供授课老师查看")
     password_hash: Mapped[str | None] = mapped_column(String(255), comment="登录密码的哈希值")
     email: Mapped[str | None] = mapped_column(String(254), unique=True, comment="学员联系邮箱")
     phone: Mapped[str | None] = mapped_column(String(16), unique=True, comment="学员联系手机号")

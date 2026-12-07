@@ -20,7 +20,7 @@ class TrialSlot(Base):
     tutor_id: Mapped[UUID] = mapped_column(ForeignKey("tutors.id"), comment="授课老师 ID")
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="试听开始时间")
     is_open: Mapped[bool] = mapped_column(server_default=true(), comment="是否开放接受新预约")
-    meeting_url: Mapped[str | None] = mapped_column(String(2048), comment="上课链接，仅向该时段的预约学员返回")
+    meeting_url: Mapped[str | None] = mapped_column(String(2048), comment="上课链接，向未取消预约的学员及授课老师返回")
 
 
 class TrialBooking(Base):

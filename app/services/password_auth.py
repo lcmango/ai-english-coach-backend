@@ -6,13 +6,13 @@ from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.auth import LoginIdentity, PasswordRateLimit, User
-from app.schemas.auth import ContactInput, ContactOutput, CurrentUser, PasswordLogin, PhoneRequest, Register
-from app.services.auth import AuthError, create_session, lock, now_utc
+from app.models.auth import LoginIdentity, LoginSession, PasswordRateLimit, User
+from app.schemas.auth import ContactInput, ContactOutput, CurrentUser, PasswordChange, PasswordLogin, PhoneRequest, ProfilePatch, Register
+from app.services.auth import AuthError, create_session, lock, now_utc, session_user
 
 hasher = PasswordHasher()
 # 不存在的用户名也做一次哈希校验，减小从响应时间判断账号是否存在的差异。
@@ -42,7 +42,7 @@ def throttle(db: Session, action: str, source: str, limit: int, account_key: str
 
 
 def write_account(db: Session, write: Callable[[], None]) -> None:
-    # 唯一约束处理并发注册或修改联系方式，避免两个账号共享同一登录标识。
+    # 使用数据库唯一约束处理并发注册和登录标识更新。
     try:
         write()
     except IntegrityError as error:
@@ -81,6 +81,46 @@ def save_contact(db: Session, user_id: UUID, contact: ContactInput) -> ContactOu
     return result
 
 
+def lock_account_for_update(db: Session, user_id: UUID, token: str | None) -> User:
+    user = db.get(User, user_id, with_for_update=True, populate_existing=True)
+    # 拿到账号锁后重新验会话，避免排队中的请求使用刚被撤销的会话。
+    if user is None or session_user(db, token) != user_id:
+        raise AuthError(401, "请先登录")
+    return user
+
+
+def update_profile(db: Session, user_id: UUID, token: str | None, payload: ProfilePatch) -> CurrentUser:
+    user = lock_account_for_update(db, user_id, token)
+    if payload.contact is not None:
+        apply_contact(db, user, payload.contact)
+    if payload.username is not None:
+        user.username = payload.username
+    # 两个字段一起提交，任一登录标识冲突都回滚整次资料更新。
+    write_account(db, db.commit)
+    return account(db, user_id)
+
+
+def change_password(
+    db: Session, user_id: UUID, token: str | None, payload: PasswordChange, source: str,
+) -> None:
+    throttle(db, "change-password", source, 20, str(user_id))
+    user = lock_account_for_update(db, user_id, token)
+    if user.password_hash is None:
+        raise AuthError(409, "当前账号尚未设置密码")
+    current_password = payload.current_password.get_secret_value()
+    new_password = payload.new_password.get_secret_value()
+    try:
+        hasher.verify(user.password_hash, current_password)
+    except VerifyMismatchError:
+        raise AuthError(400, "当前密码错误") from None
+    if current_password == new_password:
+        raise AuthError(400, "新密码不能与当前密码相同")
+    user.password_hash = hasher.hash(new_password)
+    # 密码与会话在同一事务中更新，避免只完成其中一步。
+    db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
+    db.commit()
+
+
 def register(db: Session, payload: Register, source: str) -> tuple[UUID, str]:
     throttle(db, "register", source, 10)
     user_id = uuid4()
@@ -97,21 +137,31 @@ def register(db: Session, payload: Register, source: str) -> tuple[UUID, str]:
 
 
 def login(db: Session, payload: PasswordLogin, source: str) -> tuple[UUID, str]:
-    value = payload.identifier.strip().lower()
-    if "@" in value:
-        statement = select(User).where(User.email == value)
+    identifier = payload.identifier
+    contact_identifier = identifier.strip()
+    if "@" in contact_identifier:
+        account_key = contact_identifier.lower()
+        statement = select(User).where(User.email == account_key)
         user = db.scalar(statement)
     else:
         # 纯数字也可以是旧用户名。若两种标识恰好都存在，优先匹配相同的用户名。
         try:
-            phone = PhoneRequest(phone=value).phone
+            phone = PhoneRequest(phone=contact_identifier).phone
         except ValueError:
             phone = None
-        user = db.scalar(select(User).where(User.username == value))
+        # 只有联系方式需要规范化，用户名按原始输入精确查询。
+        statement = select(User).where(User.username == identifier)
+        user = db.scalar(statement)
         if user is None and phone:
-            user = db.scalar(select(User).where(User.phone == phone))
-        value = phone or value
-    throttle(db, "login", source, 40, str(user.id) if user else value)
+            statement = select(User).where(User.phone == phone)
+            user = db.scalar(statement)
+        account_key = phone or identifier
+    throttle(db, "login", source, 40, str(user.id) if user else account_key)
+    if user is not None:
+        # 与改密使用同一把账号锁，按最新密码校验后才能创建会话。
+        user = db.scalar(
+            statement.where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
+        )
     password = payload.password.get_secret_value()
     try:
         hasher.verify(user.password_hash if user and user.password_hash else dummy_hash, password)

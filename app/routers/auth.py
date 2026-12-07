@@ -3,11 +3,16 @@ from ipaddress import ip_address
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database import get_db
-from app.schemas.auth import CodeLogin, CodeSent, ContactInput, ContactOutput, CurrentUser, PasswordLogin, PhoneRequest, Register
+from app.models.tutor import Tutor
+from app.schemas.auth import (
+    CodeLogin, CodeSent, ContactInput, ContactOutput, CurrentUser, PasswordChange, PasswordLogin,
+    PhoneRequest, ProfilePatch, Register,
+)
 from app.services import auth, password_auth
 from app.services.sms import deliver_code
 
@@ -107,7 +112,10 @@ def password_login(payload: PasswordLogin, request: Request, response: Response,
 @router.get("/me", response_model_exclude_none=True)
 def me(response: Response, db: Database, token: Token = None) -> CurrentUser:
     response.headers["Cache-Control"] = "no-store"
-    return password_auth.account(db, require_user(db, token))
+    user_id = require_user(db, token)
+    account = password_auth.account(db, user_id)
+    account.is_tutor = db.scalar(select(Tutor.id).where(Tutor.user_id == user_id)) is not None
+    return account
 
 
 @router.put("/me/contact")
@@ -123,10 +131,39 @@ def update_contact(payload: ContactInput, request: Request, response: Response,
     return contact
 
 
+@router.patch("/me/profile", response_model_exclude_none=True)
+def update_profile(payload: ProfilePatch, request: Request, response: Response,
+                   db: Database, token: Token = None) -> CurrentUser:
+    check_origin(request)
+    user_id = require_user(db, token)
+    try:
+        account = password_auth.update_profile(db, user_id, token, payload)
+    except auth.AuthError as error:
+        raise HTTPException(error.status, error.detail) from error
+    response.headers["Cache-Control"] = "no-store"
+    return account
+
+
+@router.put("/me/password", status_code=204)
+def update_password(payload: PasswordChange, request: Request, settings: Config,
+                    db: Database, token: Token = None) -> Response:
+    check_origin(request)
+    user_id = require_user(db, token)
+    try:
+        password_auth.change_password(db, user_id, token, payload, request.client.host if request.client else "")
+    except auth.AuthError as error:
+        raise HTTPException(error.status, error.detail) from error
+    return clear_session_cookie(settings)
+
+
 @router.post("/logout", status_code=204)
 def logout(request: Request, settings: Config, db: Database, token: Token = None) -> Response:
     check_origin(request)
     auth.logout(db, token)
-    response = Response(status_code=204)
+    return clear_session_cookie(settings)
+
+
+def clear_session_cookie(settings: Settings) -> Response:
+    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
     response.delete_cookie(COOKIE, httponly=True, secure=settings.auth_cookie_secure, samesite="strict")
     return response

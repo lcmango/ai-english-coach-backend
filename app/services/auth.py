@@ -119,7 +119,7 @@ def create_session(db: Session, user_id: UUID, now: datetime) -> str:
 
 def session_user(db: Session, token: str | None) -> UUID:
     if token:
-        session = db.get(LoginSession, session_digest(token))
+        session = db.get(LoginSession, session_digest(token), populate_existing=True)
         if session and session.expires_at > now_utc():
             return session.user_id
     raise AuthError(401, "请先登录")

@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import ARRAY, DateTime, String, Text, Uuid, false, func, text
+from sqlalchemy import ARRAY, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, false, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
@@ -9,9 +9,16 @@ from app.models import Base
 
 class Tutor(Base):
     __tablename__ = "tutors"
-    __table_args__ = {"comment": "老师公开档案，供老师列表和试听选老师使用"}
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_tutors_user_id"),
+        {"comment": "老师公开档案，供老师列表和试听选老师使用"},
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4, comment="老师 ID，供排期和预约引用")
+    user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", name="fk_tutors_user_id", ondelete="SET NULL"),
+        comment="运营绑定的登录账号 ID，未绑定时为空",
+    )
     name: Mapped[str] = mapped_column(String(100), comment="前端展示的老师姓名")
     avatar_url: Mapped[str | None] = mapped_column(Text, comment="头像地址，未配置时由前端展示默认头像")
     bio: Mapped[str | None] = mapped_column(Text, comment="面向学员的老师简介")

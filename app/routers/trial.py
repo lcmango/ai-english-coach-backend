@@ -4,10 +4,11 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy import select
 
+from app.models.auth import User
 from app.models.trial import TrialBooking, TrialSlot
 from app.models.tutor import Tutor
 from app.routers.auth import Database, Token, check_origin, require_user
-from app.schemas.trial import CreateTrialBooking, TrialBookingSummary, TrialNeeds, TrialSlotSummary
+from app.schemas.trial import CreateTrialBooking, TrialBookingSummary, TrialNeeds, TrialSlotSummary, TutorTrialBookingSummary
 from app.schemas.tutor import TutorSummary
 from app.services.auth import now_utc
 
@@ -114,6 +115,36 @@ def my_bookings(response: Response, db: Database, token: Token = None) -> list[T
         .order_by(TrialBooking.created_at.desc(), TrialBooking.id)
     )
     return [booking_summary(booking, slot, tutor) for booking, slot, tutor in rows]
+
+
+@router.get("/tutor/me/trial-bookings", summary="查询当前老师的试听课表")
+def tutor_bookings(response: Response, db: Database, token: Token = None) -> list[TutorTrialBookingSummary]:
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+    if db.scalar(select(Tutor.id).where(Tutor.user_id == user_id)) is None:
+        raise HTTPException(403, "当前账号未绑定老师档案")
+
+    # 通过时段所属老师校验预约归属，每次查询都使用当前账号绑定。
+    rows = db.execute(
+        select(TrialBooking.id, TrialBooking.cancelled_at, TrialSlot, User.display_name, User.username)
+        .join(TrialSlot, TrialSlot.id == TrialBooking.slot_id)
+        .join(Tutor, Tutor.id == TrialSlot.tutor_id)
+        .join(User, User.id == TrialBooking.user_id)
+        .where(Tutor.user_id == user_id)
+        .order_by(TrialSlot.starts_at, TrialBooking.created_at, TrialBooking.id)
+    )
+    return [
+        TutorTrialBookingSummary(
+            id=booking_id,
+            status="confirmed" if cancelled_at is None else "cancelled",
+            slot=slot_summary(slot),
+            # 旧用户名可能是手机号。没有可公开的名字时使用通用称呼。
+            student_display_name=(display_name or "").strip()
+            or (username if username and not username.isdecimal() else "学员"),
+            meeting_url=slot.meeting_url if cancelled_at is None else None,
+        )
+        for booking_id, cancelled_at, slot, display_name, username in rows
+    ]
 
 
 @router.get("/trial-bookings/{booking_id}", summary="查询我的试听预约详情")

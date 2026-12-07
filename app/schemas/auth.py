@@ -1,9 +1,9 @@
 import re
 from uuid import UUID
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import AliasChoices, BaseModel, EmailStr, Field, SecretStr, TypeAdapter, field_validator, model_validator
+from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, EmailStr, Field, SecretStr, TypeAdapter, field_validator, model_validator
 
 
 class PhoneRequest(BaseModel):
@@ -49,21 +49,40 @@ class ContactOutput(ContactInput):
     verified: bool
 
 
+def validate_username(value: str) -> str:
+    # 避免用户名和省略 +86 的手机号共享同一个登录标识。
+    if re.fullmatch(r"1[3-9][0-9]{9}", value):
+        raise ValueError("用户名不能使用手机号格式")
+    return value
+
+
+Username = Annotated[str, Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$"),
+                     AfterValidator(validate_username)]
+
+
 class Register(BaseModel):
-    username: str = Field(min_length=3, max_length=32, pattern=r"^[a-z0-9_]+$")
+    username: Username
     password: SecretStr = Field(min_length=12, max_length=128)
     contact: ContactInput
 
-    @field_validator("username", mode="before")
-    @classmethod
-    def normalize_username(cls, value):
-        if not isinstance(value, str):
-            return value
-        value = value.strip().lower()
-        # 避免用户名和省略 +86 的手机号共享同一个登录标识。
-        if re.fullmatch(r"1[3-9][0-9]{9}", value):
-            raise ValueError("用户名不能使用手机号格式")
-        return value
+
+class ProfilePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: Username | None = None
+    contact: ContactInput | None = None
+
+    @model_validator(mode="after")
+    def validate_changes(self):
+        # 省略字段表示保留原值。当前资料接口不支持用 null 清空字段。
+        if not self.model_fields_set or any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("请提供至少一个资料字段，且字段值不能为空")
+        return self
+
+
+class PasswordChange(BaseModel):
+    current_password: SecretStr = Field(min_length=1, max_length=128)
+    new_password: SecretStr = Field(min_length=12, max_length=128)
 
 
 class PasswordLogin(BaseModel):
@@ -78,3 +97,4 @@ class CurrentUser(BaseModel):
     email: str | None = None
     username: str | None = None
     contact: ContactOutput | None = None
+    is_tutor: bool | None = None
