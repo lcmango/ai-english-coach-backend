@@ -1,8 +1,8 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 from app.schemas.tutor import TutorSummary
 
@@ -11,6 +11,58 @@ class TrialSlotSummary(BaseModel):
     id: UUID
     starts_at: datetime
     ends_at: datetime
+
+
+class CreateTutorTrialSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    starts_at: AwareDatetime
+
+    @field_validator("starts_at")
+    @classmethod
+    def validate_start_grid(cls, value: datetime) -> datetime:
+        # 按 UTC 检查时间网格，与数据库约束一致。
+        start = value.astimezone(timezone.utc)
+        if start.minute not in (0, 30) or start.second or start.microsecond:
+            raise ValueError("开始时间须落在 UTC 整点或半点")
+        return start
+
+
+class TutorTrialSlotSummary(TrialSlotSummary):
+    is_open: bool
+    is_booked: bool
+
+
+class TutorTrialSlotChange(CreateTutorTrialSlot):
+    is_open: StrictBool
+
+
+class TutorTrialSlotBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    changes: list[TutorTrialSlotChange] = Field(min_length=1, max_length=100)
+
+    @field_validator("changes")
+    @classmethod
+    def require_distinct_starts(cls, changes: list[TutorTrialSlotChange]) -> list[TutorTrialSlotChange]:
+        # 每项时间已转成 UTC，同一时刻用不同偏移量提交也属于重复。
+        if len({change.starts_at for change in changes}) != len(changes):
+            raise ValueError("同一开始时间只能提交一次")
+        return changes
+
+
+class TutorTrialSlotConflict(BaseModel):
+    starts_at: datetime
+    reason: Literal["booked", "started", "outside_booking_window"]
+
+
+class TutorTrialSlotBatchConflictDetail(BaseModel):
+    message: str
+    conflicts: list[TutorTrialSlotConflict]
+
+
+class TutorTrialSlotBatchConflictResponse(BaseModel):
+    detail: TutorTrialSlotBatchConflictDetail
 
 
 class TrialNeeds(BaseModel):
