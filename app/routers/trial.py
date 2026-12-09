@@ -11,7 +11,7 @@ from app.models.trial import TrialBooking, TrialSlot
 from app.models.tutor import Tutor
 from app.routers.auth import Database, Token, check_origin, require_user
 from app.schemas.trial import (
-    CreateTrialBooking, CreateTutorTrialSlot, TrialBookingSummary, TrialNeeds,
+    CreateTrialBooking, CreateTutorTrialSlot, TrialBookingSummary, TrialNeeds, TrialQuota,
     TrialSlotSummary, TutorTrialBookingSummary, TutorTrialSlotBatch, TutorTrialSlotBatchConflictResponse,
     TutorTrialSlotConflict, TutorTrialSlotSummary,
 )
@@ -22,6 +22,16 @@ router = APIRouter(prefix="/api/v1", tags=["试听预约"])
 TRIAL_DURATION = timedelta(minutes=25)
 BOOKING_WINDOW = timedelta(days=21)
 CANCELLATION_NOTICE = timedelta(hours=24)
+TRIAL_QUOTA = 1
+
+
+def remaining_trial_quota(db: Database, user_id: UUID) -> int:
+    # 所有未取消的预约都占用资格，包括已上完或爽约的历史预约。
+    # 只需检查是否存在，兼容规则上线前已有多条预约的账号。
+    used = db.scalar(select(select(TrialBooking.id).where(
+        TrialBooking.user_id == user_id, TrialBooking.cancelled_at.is_(None),
+    ).exists()))
+    return 0 if used else TRIAL_QUOTA
 
 
 def slot_summary(slot: TrialSlot) -> TrialSlotSummary:
@@ -226,7 +236,10 @@ def set_tutor_trial_slot_state(
 
 @router.post(
     "/trial-bookings", status_code=201, summary="创建试听预约",
-    responses={200: {"model": TrialBookingSummary, "description": "本人重复提交，返回原预约"}},
+    responses={
+        200: {"model": TrialBookingSummary, "description": "本人重复提交，返回原预约"},
+        409: {"description": "试听次数已用完或时段不可预约"},
+    },
 )
 def create_booking(
     payload: CreateTrialBooking, request: Request, response: Response, db: Database, token: Token = None,
@@ -235,7 +248,8 @@ def create_booking(
     user_id = require_user(db, token)
     response.headers["Cache-Control"] = "no-store"
 
-    # 创建和取消都先锁定时段，部分唯一索引同时保护数据库的其他写入入口。
+    # 创建和取消固定先锁学员，再锁时段。学员锁防止跨时段并发预约超额。
+    lock(db, f"student-trial-booking:{user_id}")
     row = db.execute(
         select(TrialSlot, Tutor)
         .join(Tutor, Tutor.id == TrialSlot.tutor_id)
@@ -255,6 +269,8 @@ def create_booking(
 
     if not tutor.is_published:
         raise HTTPException(404, "试听时段不存在")
+    if remaining_trial_quota(db, user_id) == 0:
+        raise HTTPException(409, {"code": "trial_quota_exhausted", "message": "试听次数已用完"})
     now = now_utc()
     if booking is not None or not slot.is_open or not now < slot.starts_at <= now + BOOKING_WINDOW:
         raise HTTPException(409, "该时段已不可预约，请重新选择")
@@ -311,6 +327,13 @@ def tutor_bookings(response: Response, db: Database, token: Token = None) -> lis
     ]
 
 
+@router.get("/trial-bookings/quota", summary="查询我的试听次数")
+def my_trial_quota(response: Response, db: Database, token: Token = None) -> TrialQuota:
+    user_id = require_user(db, token)
+    response.headers["Cache-Control"] = "no-store"
+    return TrialQuota(limit=TRIAL_QUOTA, remaining=remaining_trial_quota(db, user_id))
+
+
 @router.get("/trial-bookings/{booking_id}", summary="查询我的试听预约详情")
 def my_booking(
     booking_id: UUID, response: Response, db: Database, token: Token = None,
@@ -340,7 +363,8 @@ def cancel_booking(
     user_id = require_user(db, token)
     response.headers["Cache-Control"] = "no-store"
 
-    # 与创建预约使用同一把时段行锁，拿到锁后再读取预约的最新状态。
+    # 与创建预约保持同一加锁顺序，取消提交后才能重新使用试听资格。
+    lock(db, f"student-trial-booking:{user_id}")
     slot = db.scalar(
         select(TrialSlot)
         .join(TrialBooking, TrialBooking.slot_id == TrialSlot.id)
@@ -356,7 +380,7 @@ def cancel_booking(
         now = now_utc()
         if now > slot.starts_at - CANCELLATION_NOTICE:
             raise HTTPException(409, "已过自助取消时间")
-        # 保留预约历史。取消提交后，该预约不再占用时段。
+        # 保留预约历史。取消提交时同时释放时段和该预约占用的资格。
         booking.cancelled_at = now
     result = booking_summary(booking, slot, tutor)
     db.commit()

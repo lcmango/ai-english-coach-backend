@@ -8,6 +8,7 @@
 | GET | `/tutors/{tutor_id}/availability` | 查询未来 21 天可约时段，每项含 `id`、`starts_at` 和 `ends_at` |
 | POST | `/trial-bookings` | 登录后提交时段和学习需求，成功时返回回执 |
 | GET | `/trial-bookings` | 查询当前学员的预约，最新创建的在前 |
+| GET | `/trial-bookings/quota` | 查询当前学员的试听次数上限和剩余次数 |
 | GET | `/trial-bookings/{booking_id}` | 查询当前学员的指定预约 |
 | POST | `/trial-bookings/{booking_id}/cancel` | 取消当前学员的指定预约，返回更新后的回执 |
 | GET | `/tutor/me/trial-bookings` | 查询当前老师名下的试听预约 |
@@ -18,6 +19,12 @@
 | POST | `/tutor/me/trial-slots/{slot_id}/reopen` | 重新开放当前老师已关闭的试听时段 |
 
 老师和时段使用 UUID，前端应使用接口返回值。时间是带时区的 ISO 8601 字符串，前端可转换为学员本地时间。公开老师列表和可约时段为空时返回 `[]`。
+
+## 试听次数
+
+每个学员账号有 1 次免费试听资格，所有老师共用。预约成功即占用资格，按规则成功取消后释放。已上课或爽约的未取消预约继续占用资格。规则上线前的历史预约也按同样规则计算，有多条未取消预约的账号需在没有任何未取消预约时才会恢复资格。
+
+`GET /trial-bookings/quota` 登录后返回 `200`，例如 `{"limit":1,"remaining":1}`。已占用时 `remaining` 为 `0`，未登录返回 `401`。前端可在进入预约流程时查询，并在预约或取消成功后刷新。创建接口会在提交时重新校验。
 
 ## 创建预约
 
@@ -35,6 +42,8 @@
 - `goal` 从 0 到 5，依次表示口语、发音、听力、职场、旅行、面试。
 
 首次预约返回 `201`。同一学员重试同一时段时，有未取消的预约则返回 `200` 和原预约。时段关闭、已开始、超出 21 天或被其他学员占用时返回 `409`，前端应刷新可约时段。未登录返回 `401`，找不到时段或预约返回 `404`。
+
+向已上架老师提交新预约时，次数用完会返回 `409`，响应为 `{"detail":{"code":"trial_quota_exhausted","message":"试听次数已用完"}}`。次数校验先于时段可约性校验，同一预约的重复提交仍返回原回执。
 
 创建、查询和取消使用同一份回执结构，包含 `id`、`status`、`tutor`、`slot`、`needs`、`created_at`、`cancellation_deadline`、`cancelled_at` 和 `meeting_url`。状态为 `confirmed` 或 `cancelled`。未取消时 `cancelled_at` 为 `null`。预约已取消或运营未配置上课链接时，`meeting_url` 为 `null`。
 

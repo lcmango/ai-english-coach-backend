@@ -76,6 +76,11 @@ class CreateTrialBooking(BaseModel):
     needs: TrialNeeds
 
 
+class TrialQuota(BaseModel):
+    limit: int = Field(description="每个学员账号的免费试听次数上限")
+    remaining: int = Field(description="当前可用于新建试听预约的次数")
+
+
 class TrialBookingSummary(BaseModel):
     id: UUID
     status: Literal["confirmed", "cancelled"]
