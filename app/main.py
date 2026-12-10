@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.routers.auth import router as auth_router
+from app.routers.lesson import router as lesson_router
 from app.routers.trial import router as trial_router
 from app.routers.tutor import router as tutor_router
 
@@ -12,6 +13,7 @@ app = FastAPI(title=get_settings().app_name)
 app.include_router(auth_router)
 app.include_router(tutor_router)
 app.include_router(trial_router)
+app.include_router(lesson_router)
 
 
 @app.get("/health", tags=["系统"])

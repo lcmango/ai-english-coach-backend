@@ -1,10 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import IntegrityError
 
 from app.models.auth import User
 from app.models.trial import TrialBooking, TrialSlot
@@ -17,11 +18,11 @@ from app.schemas.trial import (
 )
 from app.schemas.tutor import TutorSummary
 from app.services.auth import lock, now_utc
+from app.services.schedule import (
+    BOOKING_WINDOW, CANCELLATION_NOTICE, SCHEDULE_CELL, TRIAL_DURATION, is_schedule_conflict, tutor_is_occupied,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["试听预约"])
-TRIAL_DURATION = timedelta(minutes=25)
-BOOKING_WINDOW = timedelta(days=21)
-CANCELLATION_NOTICE = timedelta(hours=24)
 TRIAL_QUOTA = 1
 
 
@@ -39,20 +40,15 @@ def slot_summary(slot: TrialSlot) -> TrialSlotSummary:
 
 
 def tutor_slot_summary(slot: TrialSlot, is_booked: bool) -> TutorTrialSlotSummary:
-    return TutorTrialSlotSummary(**slot_summary(slot).model_dump(), is_open=slot.is_open, is_booked=is_booked)
+    return TutorTrialSlotSummary(
+        id=slot.id, starts_at=slot.starts_at, ends_at=slot.starts_at + SCHEDULE_CELL,
+        is_open=slot.is_open, is_booked=is_booked,
+    )
 
 
-def active_booking_exists():
-    return select(TrialBooking.id).where(
-        TrialBooking.slot_id == TrialSlot.id, TrialBooking.cancelled_at.is_(None),
-    ).exists()
-
-
-def slot_is_booked(db: Database, slot_id: UUID) -> bool:
-    # 写入方必须先锁定时段，再读取当前有效预约。
-    return bool(db.scalar(select(
-        select(TrialBooking.id).where(TrialBooking.slot_id == slot_id, TrialBooking.cancelled_at.is_(None)).exists()
-    )))
+def cell_occupancy(tutor_id, starts_at):
+    # 老师管理的是整格开放时间，正式课可能占用相邻两格。
+    return tutor_is_occupied(tutor_id, starts_at, starts_at + SCHEDULE_CELL)
 
 
 def insert_open_slot(db: Database, tutor_id: UUID, starts_at: datetime) -> TrialSlot | None:
@@ -100,27 +96,27 @@ def availability(tutor_id: UUID, db: Database) -> list[TrialSlotSummary]:
             TrialSlot.is_open.is_(True),
             TrialSlot.starts_at > now,
             TrialSlot.starts_at <= now + BOOKING_WINDOW,
-            ~active_booking_exists(),
+            ~tutor_is_occupied(TrialSlot.tutor_id, TrialSlot.starts_at, TrialSlot.starts_at + TRIAL_DURATION),
         )
         .order_by(TrialSlot.starts_at)
     )
     return [slot_summary(slot) for slot in slots]
 
 
-@router.get("/tutor/me/trial-slots", summary="查询当前老师的试听时段")
+@router.get("/tutor/me/trial-slots", summary="查询当前老师的共享开放时间")
 def tutor_trial_slots(response: Response, db: Database, token: Token = None) -> list[TutorTrialSlotSummary]:
     tutor_id = require_tutor(db, token)
     response.headers["Cache-Control"] = "no-store"
     now = now_utc()
     rows = db.execute(
-        select(TrialSlot, active_booking_exists())
+        select(TrialSlot, cell_occupancy(TrialSlot.tutor_id, TrialSlot.starts_at))
         .where(TrialSlot.tutor_id == tutor_id, TrialSlot.starts_at > now, TrialSlot.starts_at <= now + BOOKING_WINDOW)
         .order_by(TrialSlot.starts_at)
     )
     return [tutor_slot_summary(slot, is_booked) for slot, is_booked in rows]
 
 
-@router.post("/tutor/me/trial-slots", status_code=201, summary="新增试听可约时段")
+@router.post("/tutor/me/trial-slots", status_code=201, summary="新增共享开放时间格")
 def create_tutor_trial_slot(
     payload: CreateTutorTrialSlot, request: Request, response: Response, db: Database, token: Token = None,
 ) -> TutorTrialSlotSummary:
@@ -133,13 +129,13 @@ def create_tutor_trial_slot(
     slot = insert_open_slot(db, tutor_id, payload.starts_at)
     if slot is None:
         raise HTTPException(409, "该时间已有试听时段")
-    result = tutor_slot_summary(slot, False)
+    result = tutor_slot_summary(slot, bool(db.scalar(select(cell_occupancy(tutor_id, slot.starts_at)))))
     db.commit()
     return result
 
 
 @router.patch(
-    "/tutor/me/trial-slots", summary="批量保存试听可约时段",
+    "/tutor/me/trial-slots", summary="批量保存共享开放时间",
     responses={409: {"model": TutorTrialSlotBatchConflictResponse, "description": "整批回滚，返回冲突时段"}},
 )
 def save_tutor_trial_slots(
@@ -175,7 +171,7 @@ def save_tutor_trial_slots(
         if starts_at <= now_utc():
             conflicts.append(TutorTrialSlotConflict(starts_at=starts_at, reason="started"))
             continue
-        is_booked = slot_is_booked(db, slot.id)
+        is_booked = bool(db.scalar(select(cell_occupancy(slot.tutor_id, slot.starts_at))))
         if slot.is_open != change.is_open and is_booked:
             conflicts.append(TutorTrialSlotConflict(starts_at=starts_at, reason="booked"))
             continue
@@ -193,14 +189,14 @@ def save_tutor_trial_slots(
     return results
 
 
-@router.post("/tutor/me/trial-slots/{slot_id}/close", summary="关闭未被预约的试听时段")
+@router.post("/tutor/me/trial-slots/{slot_id}/close", summary="关闭未被占用的开放时间格")
 def close_tutor_trial_slot(
     slot_id: UUID, request: Request, response: Response, db: Database, token: Token = None,
 ) -> TutorTrialSlotSummary:
     return set_tutor_trial_slot_state(slot_id, request, response, db, token, is_open=False)
 
 
-@router.post("/tutor/me/trial-slots/{slot_id}/reopen", summary="重新开放试听时段")
+@router.post("/tutor/me/trial-slots/{slot_id}/reopen", summary="重新开放共享时间格")
 def reopen_tutor_trial_slot(
     slot_id: UUID, request: Request, response: Response, db: Database, token: Token = None,
 ) -> TutorTrialSlotSummary:
@@ -219,7 +215,7 @@ def set_tutor_trial_slot_state(
     )
     if slot is None:
         raise HTTPException(404, "试听时段不存在")
-    is_booked = slot_is_booked(db, slot.id)
+    is_booked = bool(db.scalar(select(cell_occupancy(slot.tutor_id, slot.starts_at))))
     # 同一状态的请求可安全重试，并返回当前的预约状态。
     if slot.is_open != is_open:
         now = now_utc()
@@ -271,13 +267,23 @@ def create_booking(
         raise HTTPException(404, "试听时段不存在")
     if remaining_trial_quota(db, user_id) == 0:
         raise HTTPException(409, {"code": "trial_quota_exhausted", "message": "试听次数已用完"})
+    # 学员和时段锁之后再获取老师排期锁，与正式课预约使用同一顺序。
+    lock(db, f"tutor-occupancy:{tutor.id}")
     now = now_utc()
     if booking is not None or not slot.is_open or not now < slot.starts_at <= now + BOOKING_WINDOW:
+        raise HTTPException(409, "该时段已不可预约，请重新选择")
+    if db.scalar(select(tutor_is_occupied(tutor.id, slot.starts_at, slot.starts_at + TRIAL_DURATION))):
         raise HTTPException(409, "该时段已不可预约，请重新选择")
 
     booking = TrialBooking(user_id=user_id, slot_id=slot.id, **payload.needs.model_dump())
     db.add(booking)
-    db.flush()
+    try:
+        # 数据库触发器在同一事务登记试听占用。
+        db.flush()
+    except IntegrityError as error:
+        if is_schedule_conflict(error):
+            raise HTTPException(409, "该时段已不可预约，请重新选择") from error
+        raise
     result = booking_summary(booking, slot, tutor)
     db.commit()
     return result
@@ -299,18 +305,22 @@ def my_bookings(response: Response, db: Database, token: Token = None) -> list[T
 
 @router.get("/tutor/me/trial-bookings", summary="查询当前老师的试听课表")
 def tutor_bookings(response: Response, db: Database, token: Token = None) -> list[TutorTrialBookingSummary]:
-    user_id = require_user(db, token)
+    tutor_id = require_tutor(db, token)
     response.headers["Cache-Control"] = "no-store"
-    if db.scalar(select(Tutor.id).where(Tutor.user_id == user_id)) is None:
-        raise HTTPException(403, "当前账号未绑定老师档案")
+    return tutor_trial_booking_summaries(db, tutor_id)
 
-    # 通过时段所属老师校验预约归属，每次查询都使用当前账号绑定。
+
+def student_name(display_name: str | None, username: str | None) -> str:
+    # 旧用户名可能是手机号。没有可公开的名字时使用通用称呼。
+    return (display_name or "").strip() or (username if username and not username.isdecimal() else "学员")
+
+
+def tutor_trial_booking_summaries(db: Database, tutor_id: UUID) -> list[TutorTrialBookingSummary]:
     rows = db.execute(
         select(TrialBooking.id, TrialBooking.cancelled_at, TrialSlot, User.display_name, User.username)
         .join(TrialSlot, TrialSlot.id == TrialBooking.slot_id)
-        .join(Tutor, Tutor.id == TrialSlot.tutor_id)
         .join(User, User.id == TrialBooking.user_id)
-        .where(Tutor.user_id == user_id)
+        .where(TrialSlot.tutor_id == tutor_id)
         .order_by(TrialSlot.starts_at, TrialBooking.created_at, TrialBooking.id)
     )
     return [
@@ -318,9 +328,7 @@ def tutor_bookings(response: Response, db: Database, token: Token = None) -> lis
             id=booking_id,
             status="confirmed" if cancelled_at is None else "cancelled",
             slot=slot_summary(slot),
-            # 旧用户名可能是手机号。没有可公开的名字时使用通用称呼。
-            student_display_name=(display_name or "").strip()
-            or (username if username and not username.isdecimal() else "学员"),
+            student_display_name=student_name(display_name, username),
             meeting_url=slot.meeting_url if cancelled_at is None else None,
         )
         for booking_id, cancelled_at, slot, display_name, username in rows

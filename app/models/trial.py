@@ -13,13 +13,13 @@ class TrialSlot(Base):
         UniqueConstraint("tutor_id", "starts_at", name="uq_trial_slots_tutor_start"),
         # 试听为 25 分钟。统一在 UTC 整点或半点开始，同一老师的时段就不会重叠。
         CheckConstraint("mod(extract(epoch from starts_at), 1800) = 0", name="ck_trial_slots_start_grid"),
-        {"comment": "老师的真实试听排期，每个时段容纳一位学员"},
+        {"comment": "老师的共享半小时开放网格，供试听和正式课预约"},
     )
 
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4, comment="试听时段 ID")
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4, comment="共享开放时间格 ID")
     tutor_id: Mapped[UUID] = mapped_column(ForeignKey("tutors.id"), comment="授课老师 ID")
-    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="试听开始时间")
-    is_open: Mapped[bool] = mapped_column(server_default=true(), comment="是否开放接受新预约")
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="半小时开放格开始时间")
+    is_open: Mapped[bool] = mapped_column(server_default=true(), comment="是否开放供试听和正式课使用")
     meeting_url: Mapped[str | None] = mapped_column(String(2048), comment="上课链接，向未取消预约的学员及授课老师返回")
 
 
