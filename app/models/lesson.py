@@ -77,6 +77,7 @@ class LessonCreditEvent(Base):
     reference: Mapped[str | None] = mapped_column(String(128), unique=True, comment="全局唯一的课时发放单号，预约相关流水为空")
     phase: Mapped[str] = mapped_column(String(10), comment="流水阶段，grant 发放、freeze 冻结、settle 结算")
     actor: Mapped[str] = mapped_column(String(128), comment="触发课时变动的学员 ID 或后台操作者标识")
+    reason: Mapped[str | None] = mapped_column(String(500), comment="后台发放原因；历史流水和预约相关流水可为空")
     available_delta: Mapped[int] = mapped_column(comment="可用课时变动量")
     frozen_delta: Mapped[int] = mapped_column(comment="冻结课时变动量")
     consumed_delta: Mapped[int] = mapped_column(comment="已消耗课时变动量")

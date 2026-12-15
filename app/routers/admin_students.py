@@ -1,16 +1,19 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 
 from app.models.auth import AdminMembership, User
-from app.models.lesson import LessonCredit
+from app.models.lesson import LessonBooking, LessonCredit, LessonCreditEvent
 from app.models.tutor import Tutor
-from app.routers.admin_auth import ADMIN_PATH, require_admin
-from app.routers.auth import Database
+from app.routers.admin_auth import ADMIN_PATH, CurrentAdmin, require_admin
+from app.routers.auth import Database, check_origin
 from app.schemas.lesson import LessonCreditSummary
-from app.schemas.student import StudentDetail, StudentPage, StudentSummary
+from app.schemas.student import (
+    CreditEvent, CreditEventPage, CreditGrantResult, LessonCreditGrant, StudentDetail, StudentPage, StudentSummary,
+)
+from app.services.lesson import LessonError, grant_credit
 
 router = APIRouter(
     prefix=f"{ADMIN_PATH}/students",
@@ -78,3 +81,69 @@ def student_detail(id: UUID, response: Response, db: Database) -> StudentDetail:
             available=row.available or 0, frozen=row.frozen or 0, consumed=row.consumed or 0,
         ),
     )
+
+def require_student_account(db: Database, student_id: UUID) -> None:
+    if db.scalar(select(User.id).where(User.id == student_id, student_account())) is None:
+        raise HTTPException(404, "学员不存在", headers={"Cache-Control": "no-store"})
+
+
+def credit_event(event: LessonCreditEvent, resolution: str | None = None) -> CreditEvent:
+    # 结算流水复用预约终态区分退回、完课和爽约，历史发放允许没有原因。
+    source = event.phase
+    if event.phase == "grant":
+        source = "admin_grant" if event.reason is not None else "cli_grant"
+    elif event.phase == "settle" and resolution is not None:
+        source = resolution
+    return CreditEvent(
+        id=event.id, booking_id=event.booking_id, reference=event.reference, phase=event.phase,
+        source=source, actor=event.actor, reason=event.reason, available_delta=event.available_delta,
+        frozen_delta=event.frozen_delta, consumed_delta=event.consumed_delta, created_at=event.created_at,
+    )
+
+
+@router.post(
+    "/{id}/lesson-credits/grants", status_code=201, summary="为学员发放正式课时",
+    responses={200: {"model": CreditGrantResult, "description": "幂等重试"}},
+)
+def grant_student_credits(
+    id: UUID, payload: LessonCreditGrant, request: Request, response: Response, db: Database,
+    admin: CurrentAdmin, request_key: Annotated[UUID, Header(alias="Idempotency-Key")],
+) -> CreditGrantResult:
+    check_origin(request)
+    require_student_account(db, id)
+    try:
+        event, credit, created = grant_credit(
+            db, id, payload.quantity, f"admin-api:{request_key}", str(admin.id), payload.reason,
+        )
+    except LessonError as error:
+        raise HTTPException(error.status, {"code": error.code, "message": str(error)}) from error
+    result = CreditGrantResult(event=credit_event(event), lesson_credits=LessonCreditSummary.model_validate(credit))
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    if not created:
+        response.status_code = 200
+    return result
+
+
+@router.get("/{id}/lesson-credit-events", summary="分页查询学员课时流水")
+def list_student_credit_events(
+    id: UUID, response: Response, db: Database,
+    page: Annotated[int, Query(ge=1, le=2_147_483_647)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> CreditEventPage:
+    require_student_account(db, id)
+    response.headers["Cache-Control"] = "no-store"
+    owned = LessonCreditEvent.user_id == id
+    total = db.scalar(select(func.count()).select_from(LessonCreditEvent).where(owned)) or 0
+    offset = (page - 1) * page_size
+    items = []
+    if offset < total:
+        rows = db.execute(
+            select(LessonCreditEvent, LessonBooking.resolution)
+            .outerjoin(LessonBooking, LessonCreditEvent.booking_id == LessonBooking.id)
+            .where(owned)
+            .order_by(LessonCreditEvent.created_at.desc(), LessonCreditEvent.id.desc())
+            .offset(offset).limit(page_size)
+        )
+        items = [credit_event(event, resolution) for event, resolution in rows]
+    return CreditEventPage(items=items, total=total, page=page, page_size=page_size)

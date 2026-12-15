@@ -5,6 +5,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
+from app.models.auth import User
 from app.models.lesson import LessonBooking, LessonCredit, LessonCreditEvent, LessonSlot, TutorLessonOccupancy
 from app.models.trial import TrialSlot
 from app.models.tutor import Tutor
@@ -31,6 +32,38 @@ def lock_credit(db: Session, user_id: UUID) -> LessonCredit | None:
     # 先锁学员，再锁时段或预约。账户还不存在时也能和首次发放串行。
     lock(db, f"lesson-credit:{user_id}")
     return db.get(LessonCredit, user_id)
+
+
+def grant_credit(
+    db: Session, user_id: UUID, quantity: int, reference: str, actor: str, reason: str | None = None,
+) -> tuple[LessonCreditEvent, LessonCredit, bool]:
+    # 先按全局发放单号加锁，再锁学员余额。CLI 和后台接口走同一事务规则。
+    lock(db, f"lesson-credit-grant:{reference}")
+    existing = db.scalar(select(LessonCreditEvent).where(LessonCreditEvent.reference == reference))
+    if existing is not None and (
+        existing.user_id != user_id or existing.available_delta != quantity or existing.reason != reason
+        or (reason is not None and existing.actor != actor)
+    ):
+        raise LessonError(409, "lesson_credit_grant_conflict", "该发放单号已用于其他参数")
+    if db.get(User, user_id) is None:
+        raise LessonError(404, "student_not_found", "学员账号不存在")
+    credit = lock_credit(db, user_id)
+    if credit is None:
+        credit = LessonCredit(user_id=user_id, available=0, frozen=0, consumed=0)
+        db.add(credit)
+        db.flush()
+    if existing is not None:
+        # 重试返回原流水和当前余额，余额可能已因后续预约发生变化。
+        return existing, credit, False
+
+    credit.available += quantity
+    event = LessonCreditEvent(
+        user_id=user_id, reference=reference, phase="grant", actor=actor, reason=reason,
+        available_delta=quantity, frozen_delta=0, consumed_delta=0,
+    )
+    db.add(event)
+    db.flush()
+    return event, credit, True
 
 
 def booking_rows():

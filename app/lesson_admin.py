@@ -9,37 +9,16 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.database import get_engine
-from app.models.auth import User
-from app.models.lesson import LessonBooking, LessonCredit, LessonCreditEvent, LessonSlot
+from app.models.lesson import LessonBooking, LessonSlot
 from app.models.trial import TrialSlot
 from app.schemas.trial import CreateTutorTrialSlot
-from app.services.auth import lock, now_utc
-from app.services.lesson import LessonError, lock_credit, resolve
+from app.services.auth import now_utc
+from app.services.lesson import LessonError, grant_credit, resolve
 from app.services.schedule import LESSON_DURATION
 
 
 def grant(db: Session, args: argparse.Namespace) -> UUID:
-    # 发放单号全局去重，同一单号误用于其他学员也不会重复入账。
-    lock(db, f"lesson-credit-grant:{args.reference}")
-    existing = db.scalar(select(LessonCreditEvent).where(LessonCreditEvent.reference == args.reference))
-    if existing is not None:
-        if existing.user_id != args.student_id or existing.available_delta != args.quantity:
-            raise ValueError("该发放单号已用于其他参数")
-        return existing.id
-    if db.get(User, args.student_id) is None:
-        raise ValueError("学员账号不存在")
-    credit = lock_credit(db, args.student_id)
-    if credit is None:
-        credit = LessonCredit(user_id=args.student_id, available=0, frozen=0, consumed=0)
-        db.add(credit)
-        db.flush()
-    credit.available += args.quantity
-    event = LessonCreditEvent(
-        user_id=args.student_id, reference=args.reference, phase="grant", actor=args.actor,
-        available_delta=args.quantity, frozen_delta=0, consumed_delta=0,
-    )
-    db.add(event)
-    db.flush()
+    event, _, _ = grant_credit(db, args.student_id, args.quantity, args.reference, args.actor)
     return event.id
 
 
