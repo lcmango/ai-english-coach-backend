@@ -79,3 +79,28 @@ class PasswordRateLimit(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True, comment="按操作和来源或账号生成的限流键摘要")
     window_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), comment="当前限流窗口的开始时间")
     attempts: Mapped[int] = mapped_column(comment="当前窗口内计入限流的请求次数")
+
+
+class AdminMembership(Base):
+    """后台角色单独授予，官网的注册和资料接口不写入此表。"""
+
+    __tablename__ = "admin_memberships"
+    __table_args__ = {"comment": "运营后台角色分配，每个用户最多一条；未分配时无后台权限"}
+
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, comment="被授予后台角色的用户账号 ID",
+    )
+    role: Mapped[str] = mapped_column(String(32), comment="后台角色代码，目前支持 admin")
+
+
+class AdminSession(Base):
+    """后台令牌使用独立表。撤销成员资格时数据库同时删除对应会话。"""
+
+    __tablename__ = "admin_sessions"
+    __table_args__ = {"comment": "独立于官网的运营后台登录会话；撤销后台角色时级联清除"}
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True, comment="后台 Cookie 令牌的摘要")
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("admin_memberships.user_id", ondelete="CASCADE"), index=True, comment="会话所属的后台成员账号 ID",
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, comment="后台会话失效时间")

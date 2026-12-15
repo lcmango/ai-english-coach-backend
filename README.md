@@ -53,3 +53,22 @@ python -m pip install -r requirements.txt
 ## 老师与试听预约
 
 老师列表、可约时段、创建预约和回执查询参见 [试听预约 API 文档](docs/API_trial-bookings.md)。文档也说明了老师、排期和上课链接的录入规则。
+
+## 运营后台登录
+
+先在目标数据库执行 `.venv/bin/alembic upgrade head`。为运营人员准备一个已有密码的账号，用账号 UUID 授予或撤销后台权限：
+
+```sh
+.venv/bin/python -m app.admin_access grant --user-id "$USER_ID"
+.venv/bin/python -m app.admin_access revoke --user-id "$USER_ID"
+```
+
+管理前端通过同源代理调用以下接口。代理保留浏览器使用的域名和协议，正式环境启用 HTTPS 和安全 Cookie。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/api/v1/admin/auth/login` | 提交 `identifier` 和 `password`，成功返回 `id`、`username` 和 `role`，并设置后台 Cookie。无后台权限返回 403 |
+| GET | `/api/v1/admin/auth/me` | 查询当前后台身份。管理员的 `role` 为 `admin`，无有效后台会话返回 401 |
+| POST | `/api/v1/admin/auth/logout` | 撤销当前后台会话，返回 204 |
+
+后台 Cookie 有效期为 8 小时。撤销后台权限会删除该账号的全部后台会话。新增管理接口使用 `CurrentAdmin` 依赖校验权限，带写操作的浏览器请求同时使用 `check_origin` 校验来源。

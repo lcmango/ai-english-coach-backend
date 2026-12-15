@@ -4,6 +4,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
+from app.routers.admin_auth import router as admin_auth_router
+from app.routers.admin_students import router as admin_students_router
 from app.routers.auth import router as auth_router
 from app.routers.lesson import router as lesson_router
 from app.routers.trial import router as trial_router
@@ -11,6 +13,8 @@ from app.routers.tutor import router as tutor_router
 
 app = FastAPI(title=get_settings().app_name)
 app.include_router(auth_router)
+app.include_router(admin_auth_router)
+app.include_router(admin_students_router)
 app.include_router(tutor_router)
 app.include_router(trial_router)
 app.include_router(lesson_router)
@@ -23,7 +27,7 @@ def health() -> dict[str, str]:
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, error: RequestValidationError):
-    if not request.url.path.startswith("/api/v1/auth/"):
+    if not request.url.path.startswith(("/api/v1/auth/", "/api/v1/admin/auth/")):
         return await request_validation_exception_handler(request, error)
     # 认证校验失败时不回显请求内容，避免密码、验证码和联系方式出现在响应里。
     details = [{key: item[key] for key in ("loc", "type", "msg")} for item in error.errors()]

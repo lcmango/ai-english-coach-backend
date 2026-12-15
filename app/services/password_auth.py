@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.auth import LoginIdentity, LoginSession, PasswordRateLimit, User
+from app.models.auth import AdminSession, LoginIdentity, LoginSession, PasswordRateLimit, User
 from app.schemas.auth import ContactInput, ContactOutput, CurrentUser, PasswordChange, PasswordLogin, PhoneRequest, ProfilePatch, Register
 from app.services.auth import AuthError, create_session, lock, now_utc, session_user
 
@@ -118,6 +118,7 @@ def change_password(
     user.password_hash = hasher.hash(new_password)
     # 密码与会话在同一事务中更新，避免只完成其中一步。
     db.execute(delete(LoginSession).where(LoginSession.user_id == user_id))
+    db.execute(delete(AdminSession).where(AdminSession.user_id == user_id))
     db.commit()
 
 
@@ -136,7 +137,7 @@ def register(db: Session, payload: Register, source: str) -> tuple[UUID, str]:
     return user_id, token
 
 
-def login(db: Session, payload: PasswordLogin, source: str) -> tuple[UUID, str]:
+def verify_credentials(db: Session, payload: PasswordLogin, source: str) -> User:
     identifier = payload.identifier
     contact_identifier = identifier.strip()
     if "@" in contact_identifier:
@@ -171,6 +172,11 @@ def login(db: Session, payload: PasswordLogin, source: str) -> tuple[UUID, str]:
         raise AuthError(401, "登录标识或密码错误")
     if hasher.check_needs_rehash(user.password_hash):
         user.password_hash = hasher.hash(password)
+    return user
+
+
+def login(db: Session, payload: PasswordLogin, source: str) -> tuple[UUID, str]:
+    user = verify_credentials(db, payload, source)
     token = create_session(db, user.id, now_utc())
     db.commit()
     return user.id, token
