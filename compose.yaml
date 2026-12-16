@@ -1,4 +1,32 @@
+name: popcorn-backend
+
 services:
+  api:
+    image: popcorn-backend:latest
+    # 目标服务器为 x86_64，在 Apple 芯片的 Mac 上也构建 amd64 镜像。
+    platform: linux/amd64
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-Popcorn API}
+      AUTH_CODE_SECRET: ${AUTH_CODE_SECRET:-}
+      AUTH_DEV_MODE: "false"
+      AUTH_COOKIE_SECURE: "true"
+      # 容器通过服务名访问数据库。密码含 URL 特殊字符时用编码后的完整连接串覆盖。
+      DATABASE_URL: "${DOCKER_DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}}"
+    # 对外发布整个 API，包括 /docs 和 /openapi.json。
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   db:
     image: postgres:16
     environment:

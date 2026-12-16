@@ -1,0 +1,11 @@
+# 仅发送构建所需文件，排除本地 .env、虚拟环境和 Git 历史。
+**
+!requirements.txt
+!alembic.ini
+!alembic/
+!alembic/**
+!app/
+!app/**
+**/__pycache__/
+**/*.pyc
+**/.env*

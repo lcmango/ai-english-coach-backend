@@ -16,6 +16,21 @@ python -m pip install -r requirements.txt
 
 默认端口下，打开 http://127.0.0.1:8000/docs 查看接口文档。访问 http://127.0.0.1:8000/health 应返回 `{"status":"ok"}`。
 
+## Docker Compose 单机部署
+
+首次部署时复制 `.env.example` 为 `.env`，替换示例数据库密码并单独生成 `AUTH_CODE_SECRET`。可分别运行一次 `openssl rand -hex 32`。同步更新本地工具使用的 `DATABASE_URL`。容器默认从 `POSTGRES_*` 拼接连接串，使用 `db:5432`。
+
+确认目标数据库并备份已有数据后，在项目根目录依次执行，任一步失败先停止排查。
+
+```sh
+docker compose build api
+docker compose up -d --wait db
+docker compose run --rm --no-deps api alembic upgrade head
+docker compose up -d --wait api
+```
+
+服务器放行 TCP 8000 后，访问 `http://服务器公网IP:8000/docs`。该端口同时提供业务接口。容器启用了 Secure Cookie，登录会话需要 HTTPS。
+
 ## 手动启动本地数据库
 
 启动 Docker 后，在另一个终端执行 `docker compose up -d db`。数据库默认监听本机 5433 端口，配置在 `.env` 中。基础 API 可以独立启动，`DATABASE_URL` 用于学员认证和数据库迁移。
