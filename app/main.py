@@ -5,7 +5,9 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.routers.admin_auth import router as admin_auth_router
+from app.routers.admin_bookings import router as admin_bookings_router
 from app.routers.admin_students import router as admin_students_router
+from app.routers.admin_tutors import router as admin_tutors_router
 from app.routers.auth import router as auth_router
 from app.routers.lesson import router as lesson_router
 from app.routers.trial import router as trial_router
@@ -14,7 +16,9 @@ from app.routers.tutor import router as tutor_router
 app = FastAPI(title=get_settings().app_name)
 app.include_router(auth_router)
 app.include_router(admin_auth_router)
+app.include_router(admin_bookings_router)
 app.include_router(admin_students_router)
+app.include_router(admin_tutors_router)
 app.include_router(tutor_router)
 app.include_router(trial_router)
 app.include_router(lesson_router)
