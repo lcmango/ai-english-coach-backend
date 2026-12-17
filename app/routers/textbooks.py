@@ -1,0 +1,93 @@
+from datetime import datetime
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import func, select
+
+from app.models.textbook import Textbook
+from app.routers.auth import Database, Token, check_origin, require_user
+from app.services.textbooks import Identifier, Mode, submit
+
+router = APIRouter(prefix="/api/v1/textbooks", tags=["教材"])
+
+
+class SessionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: Identifier
+
+
+class Generate(SessionInput):
+    mode: Mode | None = None
+
+
+class Book(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    session_id: str
+    title: str
+    mode: Mode | None
+    status: str
+    stage: str
+    progress: int
+    pages: int | None
+    download_url: str | None
+    created_at: datetime
+
+
+class Page(BaseModel):
+    items: list[Book]
+    total: int
+
+
+def owner(db, token, response):
+    # 下载链接无需二次授权，不能被代理缓存或通过其他用户的 ID 获取。
+    response.headers["Cache-Control"] = "private, no-store"
+    user_id = require_user(db, token)
+    db.commit()
+    return user_id
+
+
+def save(payload, request, response, db, token, *, importing):
+    check_origin(request)
+    user_id = owner(db, token, response)
+    try:
+        return submit(db, user_id, payload.session_id, getattr(payload, "mode", None), importing=importing)
+    except ValidationError:
+        raise HTTPException(502, "教材服务数据格式异常") from None
+
+
+@router.post("", status_code=202, summary="提交或复用生成任务")
+def generate(payload: Generate, request: Request, response: Response, db: Database, token: Token = None) -> Book:
+    return save(payload, request, response, db, token, importing=False)
+
+
+@router.post("/import", summary="校验并导入一个历史会话，绝不触发生成")
+def import_history(payload: SessionInput, request: Request, response: Response, db: Database,
+                   token: Token = None) -> Book | None:
+    return save(payload, request, response, db, token, importing=True)
+
+
+@router.get("", summary="分页获取本人教材")
+def books(response: Response, db: Database, token: Token = None, page: int = Query(1, ge=1),
+          page_size: int = Query(20, ge=1, le=50), session_id: Identifier | None = None,
+          q: str = Query("", max_length=120, description="教材标题关键词，忽略英文大小写")) -> Page:
+    criteria = [Textbook.user_id == owner(db, token, response)]
+    if session_id:
+        criteria.append(Textbook.session_id == session_id)
+    # 先按账号和标题过滤，再统计、分页。输入的 % 和 _ 按普通字符匹配。
+    if q.strip():
+        criteria.append(Textbook.title.icontains(q.strip(), autoescape=True))
+    total = db.scalar(select(func.count()).select_from(Textbook).where(*criteria))
+    rows = db.scalars(select(Textbook).where(*criteria).order_by(Textbook.created_at.desc(), Textbook.id.desc())
+                      .offset((page - 1) * page_size).limit(page_size))
+    return Page(items=[Book.model_validate(row) for row in rows], total=total)
+
+
+@router.get("/{book_id}", summary="查询本人教材详情及进度")
+def detail(book_id: UUID, response: Response, db: Database, token: Token = None) -> Book:
+    user_id = owner(db, token, response)
+    row = db.scalar(select(Textbook).where(Textbook.id == book_id, Textbook.user_id == user_id))
+    if not row:
+        raise HTTPException(404, "找不到教材")
+    return row

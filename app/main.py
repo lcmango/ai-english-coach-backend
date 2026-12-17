@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -10,16 +13,34 @@ from app.routers.admin_students import router as admin_students_router
 from app.routers.admin_tutors import router as admin_tutors_router
 from app.routers.auth import router as auth_router
 from app.routers.lesson import router as lesson_router
+from app.routers.textbooks import router as textbooks_router
 from app.routers.trial import router as trial_router
 from app.routers.tutor import router as tutor_router
 
-app = FastAPI(title=get_settings().app_name)
+from app.services.textbooks import poll_loop
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    worker = asyncio.create_task(poll_loop()) if settings.textbook_api_key and settings.textbook_api_base_url else None
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
+
+app = FastAPI(title=get_settings().app_name, lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(admin_auth_router)
 app.include_router(admin_bookings_router)
 app.include_router(admin_students_router)
 app.include_router(admin_tutors_router)
 app.include_router(tutor_router)
+app.include_router(textbooks_router)
 app.include_router(trial_router)
 app.include_router(lesson_router)
 
