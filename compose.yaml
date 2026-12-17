@@ -13,13 +13,17 @@ services:
     environment:
       APP_NAME: ${APP_NAME:-Popcorn API}
       AUTH_CODE_SECRET: ${AUTH_CODE_SECRET:-}
+      TEXTBOOK_API_BASE_URL: ${TEXTBOOK_API_BASE_URL:-}
+      TEXTBOOK_API_KEY: ${TEXTBOOK_API_KEY:-}
       AUTH_DEV_MODE: "false"
       AUTH_COOKIE_SECURE: "true"
       # 容器通过服务名访问数据库。密码含 URL 特殊字符时用编码后的完整连接串覆盖。
       DATABASE_URL: "${DOCKER_DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}}"
-    # 对外发布整个 API，包括 /docs 和 /openapi.json。
-    ports:
-      - "8000:8000"
+    # 数据库只加入项目默认网络。前端通过共享网络中的别名访问 API。
+    networks:
+      default: {}
+      web:
+        aliases: [popcorn-backend]
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
       interval: 15s
@@ -43,6 +47,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+networks:
+  web:
+    external: true
+    name: popcorn-web
 
 volumes:
   postgres_data:

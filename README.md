@@ -16,6 +16,12 @@ python -m pip install -r requirements.txt
 
 默认端口下，打开 http://127.0.0.1:8000/docs 查看接口文档。访问 http://127.0.0.1:8000/health 应返回 `{"status":"ok"}`。
 
+## tar 包部署与远程 PostgreSQL
+
+将 `deploy-backend.sh` 和 `popcorn-backend.tar` 放在服务器同一目录。首次执行 `sudo bash deploy-backend.sh init`，按提示粘贴完整 PostgreSQL URL。脚本在服务器生成 `backend.env`（root 所有，权限 600），其中包含连接串和随机认证密钥。修改配置可使用 `sudoedit backend.env`。
+
+执行 `sudo bash deploy-backend.sh deploy` 加载镜像，并在切换容器前只读检查数据库连接及老师表。新库需先单独执行 Alembic 迁移。配置更新后也需执行 deploy。前端通过共享网络 `popcorn-web` 代理请求，部署后可用 `curl -i http://127.0.0.1/api/v1/tutors` 验证。
+
 ## Docker Compose 单机部署
 
 首次部署时复制 `.env.example` 为 `.env`，替换示例数据库密码并单独生成 `AUTH_CODE_SECRET`。可分别运行一次 `openssl rand -hex 32`。同步更新本地工具使用的 `DATABASE_URL`。容器默认从 `POSTGRES_*` 拼接连接串，使用 `db:5432`。
@@ -23,13 +29,14 @@ python -m pip install -r requirements.txt
 确认目标数据库并备份已有数据后，在项目根目录依次执行，任一步失败先停止排查。
 
 ```sh
+docker network inspect popcorn-web >/dev/null 2>&1 || docker network create popcorn-web
 docker compose build api
 docker compose up -d --wait db
 docker compose run --rm --no-deps api alembic upgrade head
 docker compose up -d --wait api
 ```
 
-服务器放行 TCP 8000 后，访问 `http://服务器公网IP:8000/docs`。该端口同时提供业务接口。容器启用了 Secure Cookie，登录会话需要 HTTPS。
+前端容器也需加入 `popcorn-web`，通过 `http://popcorn-backend:8000` 转发 API、`/docs` 和 `/openapi.json`。仅前端发布 HTTP 80，访问 `http://服务器公网IP/docs`。容器启用了 Secure Cookie，登录会话需要 HTTPS。
 
 ## 手动启动本地数据库
 
