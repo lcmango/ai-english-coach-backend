@@ -13,21 +13,25 @@ from app.routers.admin_students import router as admin_students_router
 from app.routers.admin_tutors import router as admin_tutors_router
 from app.routers.auth import router as auth_router
 from app.routers.lesson import router as lesson_router
+from app.routers.materials import router as materials_router
 from app.routers.textbooks import router as textbooks_router
 from app.routers.trial import router as trial_router
 from app.routers.tutor import router as tutor_router
 
+from app.models.textbook import Listening, Textbook
 from app.services.textbooks import poll_loop
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
-    worker = asyncio.create_task(poll_loop()) if settings.textbook_api_key and settings.textbook_api_base_url else None
+    workers = []
+    if settings.textbook_api_key and settings.textbook_api_base_url:
+        workers = [asyncio.create_task(poll_loop(model)) for model in (Textbook, Listening)]
     try:
         yield
     finally:
-        if worker:
+        for worker in workers:
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
@@ -43,6 +47,7 @@ app.include_router(tutor_router)
 app.include_router(textbooks_router)
 app.include_router(trial_router)
 app.include_router(lesson_router)
+app.include_router(materials_router)
 
 
 @app.get("/health", tags=["系统"])

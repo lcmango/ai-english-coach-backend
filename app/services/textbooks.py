@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 from uuid import UUID, uuid5
 
 from fastapi import HTTPException
@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_engine
-from app.models.textbook import Textbook
+from app.models.textbook import Listening, Textbook
+from app.services.storage import NoRedirect, archive
 from app.services.auth import now_utc
 
 logger = logging.getLogger(__name__)
@@ -36,25 +37,22 @@ class RemoteJob(BaseModel):
     download_url: str | None = None
 
 
-class NoRedirect(HTTPRedirectHandler):
-    # 避免将 X-API-Key 转发到重定向目标。
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def upstream(path: str, body: dict | None = None):
+def upstream(path: str, body: dict | None = None, *, method=None, stream=False):
     config = get_settings()
     key = config.textbook_api_key
     base = config.textbook_api_base_url.rstrip("/")
     if not key or not key.get_secret_value() or not base.startswith("https://"):
         raise HTTPException(503, "教材服务尚未配置")
     request = Request(
-        f"{base}/v1/{path}", data=None if body is None else json.dumps(body).encode(),
+        f"{base}/v1/{path}", method=method, data=None if body is None else json.dumps(body).encode(),
         headers={"X-API-Key": key.get_secret_value(), "Content-Type": "application/json"},
     )
     try:
-        with build_opener(NoRedirect).open(request, timeout=12) as response:
-            return json.load(response)
+        response = build_opener(NoRedirect).open(request, timeout=135 if stream else 12)
+        if stream:
+            return response
+        with response:
+            return None if method == "PUT" else json.load(response)
     except HTTPError as error:
         status = error.code if error.code in (400, 404, 409, 422, 429) else 502
         raise HTTPException(status, "教材服务拒绝请求") from None
@@ -72,6 +70,8 @@ def history(session_id: str) -> list[RemoteJob]:
 def apply_job(row: Textbook, job: RemoteJob) -> None:
     if row.session_id != job.session_id or (row.job_id and row.job_id != job.id):
         raise HTTPException(502, "教材任务不匹配")
+    if job.status == "succeeded" and not job.download_url:
+        raise HTTPException(502, "教材缺少下载地址")
     row.job_id = job.id
     row.title = job.title or row.title
     row.mode = job.mode or row.mode
@@ -79,6 +79,9 @@ def apply_job(row: Textbook, job: RemoteJob) -> None:
     row.pages = job.pages
     row.download_url = job.download_url if job.status == "succeeded" else None
     row.next_poll = now_utc() + timedelta(seconds=4) if job.status in ("pending", "running") else None
+    if row.download_url:
+        # 导入历史记录时也只入队，避免在数据库事务中批量下载 PDF。
+        row.status, row.stage, row.next_poll = "running", "正在保存 PDF", now_utc()
     # 上游无时区的时间戳按 UTC 解释，旧记录按真实生成时间排序。
     row.created_at = job.created_at if job.created_at.tzinfo else job.created_at.replace(tzinfo=timezone.utc)
 
@@ -142,37 +145,67 @@ def submit(db: Session, owner: UUID, session_id: str, mode: Mode | None, *, impo
     return row
 
 
-def poll_one() -> bool:
-    with Session(get_engine(), expire_on_commit=False) as db:
-        # 短事务领取一条到期任务。进程重启后租约自动到期，不持锁等待网络。
-        row = db.scalar(select(Textbook).where(Textbook.next_poll <= now_utc())
-                        .order_by(Textbook.next_poll).limit(1).with_for_update(skip_locked=True))
-        if not row:
-            return False
-        row.next_poll = now_utc() + timedelta(seconds=30)
-        db.commit()
-        try:
+def update_material(row):
+    if isinstance(row, Textbook):
+        if not row.download_url:
             if row.job_id:
                 job = RemoteJob.model_validate(upstream(f"jobs/{row.job_id}"))
             else:
+                # 提交超时时只查历史，绝不重新发送付费请求。
                 jobs = history(row.session_id)
                 if not jobs or jobs[0].id == row.previous_job:
-                    return True
+                    row.next_poll = now_utc() + timedelta(seconds=30)
+                    return
                 job = jobs[0]
             apply_job(row, job)
+        if row.download_url:
+            key = f"textbooks/{row.user_id}/{row.id}.pdf"
+            archive(row.download_url, key)
+            row.object_key, row.download_url = key, None
+            row.status, row.stage, row.progress, row.next_poll = "succeeded", "", 100, None
+        return
+
+    data = upstream(f"listenings/{row.job_id}")
+    status = data["status"]
+    if data["id"] != row.job_id or status not in ("pending", "running", "failed", "succeeded"):
+        raise ValueError("听力任务不匹配")
+    if status == "succeeded":
+        key = f"audio/listenings/{row.user_id}/{row.id}.mp3"
+        archive(data["audio_url"], key)
+        row.object_key = key
+        # 保留本地判分依据，后续查询无需依赖外部任务的有效期。
+        row.material = {k: data.get(k) for k in ("title", "questions", "script", "transcript")}
+    else:
+        row.material = {k: data.get(k) for k in ("progress", "stage")}
+    row.status = status
+    row.next_poll = now_utc() + timedelta(seconds=4) if status in ("pending", "running") else None
+
+
+def poll_one(model) -> bool:
+    with Session(get_engine(), expire_on_commit=False) as db:
+        row = db.scalar(select(model).where(model.next_poll <= now_utc())
+                        .order_by(model.next_poll).limit(1).with_for_update(skip_locked=True))
+        if not row:
+            return False
+        # 领取任务后立即释放行锁。进程中断或 S3 暂时不可用时，租约到期自动重试。
+        row.next_poll = now_utc() + timedelta(minutes=3)
+        db.commit()
+        try:
+            update_material(row)
             db.commit()
-        except (HTTPException, ValidationError):
-            logger.warning("教材状态读取失败，稍后重试 id=%s", row.id)
+        except Exception as exc:
+            db.rollback()
+            # 异常原文可能含下载地址或签名参数。
+            logger.warning("%s 同步失败，将重试 (%s)", model.__name__, type(exc).__name__)
         return True
 
 
-async def poll_loop():
-    # 页面关闭后仍由 API 进程更新进度，终态任务不再请求外部服务。
+async def poll_loop(model=Textbook):
     while True:
         try:
-            if await asyncio.to_thread(poll_one):
+            if await asyncio.to_thread(poll_one, model):
                 continue
         except Exception:
-            logger.exception("教材轮询暂不可用")
+            logger.exception("材料轮询暂不可用")
             await asyncio.sleep(15)
         await asyncio.sleep(2)

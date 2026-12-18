@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import func, select
 
 from app.models.textbook import Textbook
+from app.services.storage import signed
 from app.routers.auth import Database, Token, check_origin, require_user
 from app.services.textbooks import Identifier, Mode, submit
 
@@ -32,6 +33,7 @@ class Book(BaseModel):
     progress: int
     pages: int | None
     download_url: str | None
+    attachment_url: str | None = None
     created_at: datetime
 
 
@@ -48,11 +50,23 @@ def owner(db, token, response):
     return user_id
 
 
+def present(row: Textbook) -> Book:
+    # 旧记录完成转存之前仍可用原链接。签名不落库，重新打开列表即可刷新。
+    book = Book.model_validate(row)
+    if row.object_key:
+        book.download_url = signed(row.object_key)
+        book.attachment_url = signed(row.object_key, pdf_title=row.title)
+    elif row.status != "succeeded":
+        book.download_url = None
+    return book
+
+
 def save(payload, request, response, db, token, *, importing):
     check_origin(request)
     user_id = owner(db, token, response)
     try:
-        return submit(db, user_id, payload.session_id, getattr(payload, "mode", None), importing=importing)
+        row = submit(db, user_id, payload.session_id, getattr(payload, "mode", None), importing=importing)
+        return present(row) if row else None
     except ValidationError:
         raise HTTPException(502, "教材服务数据格式异常") from None
 
@@ -81,7 +95,7 @@ def books(response: Response, db: Database, token: Token = None, page: int = Que
     total = db.scalar(select(func.count()).select_from(Textbook).where(*criteria))
     rows = db.scalars(select(Textbook).where(*criteria).order_by(Textbook.created_at.desc(), Textbook.id.desc())
                       .offset((page - 1) * page_size).limit(page_size))
-    return Page(items=[Book.model_validate(row) for row in rows], total=total)
+    return Page(items=[present(row) for row in rows], total=total)
 
 
 @router.get("/{book_id}", summary="查询本人教材详情及进度")
@@ -90,4 +104,4 @@ def detail(book_id: UUID, response: Response, db: Database, token: Token = None)
     row = db.scalar(select(Textbook).where(Textbook.id == book_id, Textbook.user_id == user_id))
     if not row:
         raise HTTPException(404, "找不到教材")
-    return row
+    return present(row)
