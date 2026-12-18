@@ -13,6 +13,10 @@ class Settings(BaseSettings):
     auth_code_secret: SecretStr | None = None
     textbook_api_base_url: str = ""
     textbook_api_key: SecretStr | None = None
+    aws_region: str = ""
+    aws_s3_bucket: str = ""
+    aws_access_key_id: SecretStr | None = None
+    aws_secret_access_key: SecretStr | None = None
     auth_dev_mode: bool = False
     auth_cookie_secure: bool = True
 
