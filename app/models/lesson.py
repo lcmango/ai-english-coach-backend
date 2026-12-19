@@ -51,6 +51,7 @@ class LessonBooking(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4, comment="正式课预约 ID")
     user_id: Mapped[UUID] = mapped_column(ForeignKey("lesson_credits.user_id"), comment="预约学员的课时账户 ID")
     slot_id: Mapped[UUID] = mapped_column(ForeignKey("lesson_slots.id"), comment="关联的正式课时段 ID")
+    payment_no: Mapped[str | None] = mapped_column(ForeignKey("purchased_credits.number"), comment="冻结的原支付单，通用赠课为空")
     request_key: Mapped[UUID] = mapped_column(comment="创建预约的幂等键，同一学员内唯一")
     status: Mapped[str] = mapped_column(String(20), server_default="confirmed", comment="预约状态，confirmed 已确认、cancelled 已取消、completed 已完成、student_no_show 学员爽约")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), comment="预约创建时间")
@@ -64,7 +65,7 @@ class LessonCreditEvent(Base):
     __table_args__ = (
         UniqueConstraint("booking_id", "phase", name="uq_lesson_credit_event_phase"),
         CheckConstraint(
-            "(phase = 'grant' AND booking_id IS NULL AND reference IS NOT NULL) OR "
+            "(phase IN ('grant', 'refund', 'restore') AND booking_id IS NULL AND reference IS NOT NULL) OR "
             "(phase IN ('freeze', 'settle') AND booking_id IS NOT NULL AND reference IS NULL)",
             name="ck_lesson_credit_event_source",
         ),
