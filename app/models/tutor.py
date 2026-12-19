@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import ARRAY, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, false, func, text
+from sqlalchemy import ARRAY, CheckConstraint, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, false, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
@@ -10,6 +10,9 @@ from app.models import Base
 class Tutor(Base):
     __tablename__ = "tutors"
     __table_args__ = (
+        CheckConstraint(
+            "unit_amount > 0 AND (NOT purchase_enabled OR unit_amount IS NOT NULL)", name="ck_tutor_pricing",
+        ),
         UniqueConstraint("user_id", name="uq_tutors_user_id"),
         {"comment": "老师公开档案，供老师列表和试听选老师使用"},
     )
@@ -28,6 +31,8 @@ class Tutor(Base):
     is_published: Mapped[bool] = mapped_column(
         server_default=false(), comment="是否公开展示，新档案默认不上架",
     )
+    unit_amount: Mapped[int | None] = mapped_column(comment="正式课单节原价，人民币分")
+    purchase_enabled: Mapped[bool] = mapped_column(server_default=false(), comment="是否开放正式课购买")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), comment="档案创建时间",
     )

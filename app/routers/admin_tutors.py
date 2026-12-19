@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 from sqlalchemy import case, func, literal, select, union_all
 from sqlalchemy.orm import aliased
@@ -10,7 +10,8 @@ from app.models.lesson import LessonSlot
 from app.models.trial import TrialSlot
 from app.models.tutor import Tutor
 from app.routers.admin_auth import ADMIN_PATH, require_admin
-from app.routers.auth import Database
+from app.routers.auth import Database, check_origin
+from app.schemas.tutor import TutorPricing
 from app.services.auth import now_utc
 from app.services.schedule import BOOKING_WINDOW, LESSON_DURATION, SCHEDULE_CELL, TRIAL_DURATION, tutor_is_occupied
 
@@ -24,7 +25,7 @@ Page = Annotated[int, Query(ge=1, le=2_147_483_647)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 
 
-class TutorItem(BaseModel):
+class TutorItem(TutorPricing):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -86,6 +87,19 @@ def list_tutors(
 def tutor_detail(id: UUID, response: Response, db: Database) -> TutorDetail:
     response.headers["Cache-Control"] = "no-store"
     return TutorDetail.model_validate(require_tutor_profile(db, id))
+
+
+@router.put("/{id}/pricing", summary="设置正式课单价及购课开关")
+def update_pricing(id: UUID, data: TutorPricing, request: Request, db: Database) -> TutorDetail:
+    check_origin(request)
+    # 同一事务更新价格与开关，避免并发修改时只保存其中一个字段。
+    tutor = db.get(Tutor, id, with_for_update=True)
+    if tutor is None:
+        raise HTTPException(404, "老师不存在")
+    tutor.unit_amount = data.unit_amount
+    tutor.purchase_enabled = data.purchase_enabled
+    db.commit()
+    return TutorDetail.model_validate(tutor)
 
 
 def slot_rows(tutor_id: UUID):
