@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.models.auth import User
 from app.models.lesson import LessonBooking, LessonCredit, LessonCreditEvent, LessonSlot, TutorLessonOccupancy
+from app.models.payment import PurchasedCredit
 from app.models.trial import TrialSlot
 from app.models.tutor import Tutor
 from app.services.auth import lock, now_utc
@@ -92,6 +93,26 @@ def lesson_availability_rows(tutor_id: UUID):
     )
 
 
+def other_tutor_credits(db: Session, user_id: UUID, tutor_id: UUID):
+    """其他老师的专属余额不可用。总账户减去这些余额，保留历史通用赠课。"""
+    return db.execute(select(
+        func.coalesce(func.sum(PurchasedCredit.available), 0).label("available"),
+        func.coalesce(func.sum(PurchasedCredit.frozen), 0).label("frozen"),
+        func.coalesce(func.sum(PurchasedCredit.consumed), 0).label("consumed"),
+    ).where(PurchasedCredit.user_id == user_id, PurchasedCredit.tutor_id != tutor_id)).one()
+
+
+def choose_batch(db: Session, credit: LessonCredit, tutor_id: UUID) -> PurchasedCredit | None:
+    # 持有学员账户锁后，按到账顺序优先用完本老师的课时，尽量保留其他完整包的退款资格。
+    batch = db.scalar(select(PurchasedCredit).where(
+        PurchasedCredit.user_id == credit.user_id, PurchasedCredit.tutor_id == tutor_id,
+        PurchasedCredit.available > 0,
+    ).order_by(PurchasedCredit.created_at, PurchasedCredit.number).limit(1).with_for_update())
+    if batch is None and credit.available <= other_tutor_credits(db, credit.user_id, tutor_id).available:
+        raise LessonError(409, "insufficient_lesson_credits", "该老师可用课时不足")
+    return batch
+
+
 def reserve(db: Session, user_id: UUID, slot_id: UUID, request_key: UUID):
     credit = lock_credit(db, user_id)
     existing = db.execute(booking_rows().where(
@@ -120,6 +141,8 @@ def reserve(db: Session, user_id: UUID, slot_id: UUID, request_key: UUID):
     if credit is None or credit.available < 1:
         raise LessonError(409, "insufficient_lesson_credits", "可用课时不足")
 
+    batch = choose_batch(db, credit, cell.tutor_id)
+
     # 和老师批量更新一样按时间从早到晚锁格子，再锁老师，避免关时段与预约交错。
     next_cell = db.scalar(select(TrialSlot).where(
         TrialSlot.tutor_id == cell.tutor_id, TrialSlot.starts_at == cell.starts_at + SCHEDULE_CELL,
@@ -145,10 +168,15 @@ def reserve(db: Session, user_id: UUID, slot_id: UUID, request_key: UUID):
         )
         db.add(slot)
         db.flush()
-    booking = LessonBooking(user_id=user_id, slot_id=slot.id, request_key=request_key)
+    booking = LessonBooking(
+        user_id=user_id, slot_id=slot.id, request_key=request_key, payment_no=batch.number if batch else None,
+    )
     try:
         db.add(booking)
         db.flush()
+        if batch:
+            batch.available -= 1
+            batch.frozen += 1
         credit.available -= 1
         credit.frozen += 1
         db.add_all([
@@ -195,6 +223,14 @@ def resolve(
     # 预约锁和唯一流水阶段保证每笔冻结只结算一次。取消时一并释放排期。
     if credit is None or credit.frozen < 1:
         raise RuntimeError("Confirmed lesson is missing its frozen credit")
+    if booking.payment_no:
+        # 取消必须退回预约时的原包，不能挪给同一老师后买的另一包。
+        batch = db.get(PurchasedCredit, booking.payment_no, with_for_update=True)
+        if not batch or batch.user_id != user_id or batch.tutor_id != slot.tutor_id or batch.frozen < 1:
+            raise RuntimeError("Confirmed lesson is missing its purchased credit")
+        batch.frozen -= 1
+        batch.available += int(cancelled)
+        batch.consumed += int(not cancelled)
     credit.frozen -= 1
     credit.available += int(cancelled)
     credit.consumed += int(not cancelled)

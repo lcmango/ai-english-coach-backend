@@ -92,6 +92,8 @@ def credit_event(event: LessonCreditEvent, resolution: str | None = None) -> Cre
     source = event.phase
     if event.phase == "grant":
         source = "admin_grant" if event.reason is not None else "cli_grant"
+        if event.actor == "payment" and (event.reference or "").startswith("payment:"):
+            source = "payment"
     elif event.phase == "settle" and resolution is not None:
         source = resolution
     return CreditEvent(

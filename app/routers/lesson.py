@@ -11,7 +11,7 @@ from app.routers.auth import Database, Token, check_origin, require_user
 from app.routers.trial import require_tutor, student_name, tutor_trial_booking_summaries
 from app.schemas.lesson import CreateLessonBooking, LessonBookingSummary, LessonCreditSummary, TutorBookingSummary
 from app.schemas.trial import TrialSlotSummary
-from app.services.lesson import LessonError, booking_rows, lesson_availability_rows, reserve, resolve
+from app.services.lesson import LessonError, booking_rows, lesson_availability_rows, lock_credit, other_tutor_credits, reserve, resolve
 from app.services.schedule import CANCELLATION_NOTICE
 
 router = APIRouter(prefix="/api/v1", tags=["正式课预约"])
@@ -35,12 +35,18 @@ def booking_error(error: LessonError) -> HTTPException:
 
 
 @router.get("/lesson-credits", summary="查询我的正式课余额")
-def my_credits(response: Response, db: Database, token: Token = None) -> LessonCreditSummary:
+def my_credits(response: Response, db: Database, token: Token = None, tutor_id: UUID | None = None) -> LessonCreditSummary:
     user_id = require_user(db, token)
     response.headers["Cache-Control"] = "no-store"
-    credit = db.get(LessonCredit, user_id)
+    credit = lock_credit(db, user_id) if tutor_id else db.get(LessonCredit, user_id)
     if credit is None:
         return LessonCreditSummary(available=0, frozen=0, consumed=0)
+    if tutor_id:
+        other = other_tutor_credits(db, user_id, tutor_id)
+        return LessonCreditSummary(
+            available=credit.available - other.available, frozen=credit.frozen - other.frozen,
+            consumed=credit.consumed - other.consumed,
+        )
     return LessonCreditSummary.model_validate(credit)
 
 

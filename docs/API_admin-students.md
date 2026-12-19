@@ -76,6 +76,6 @@
 }
 ```
 
-`source` 区分后台发放（`admin_grant`）、命令行发放（`cli_grant`）、预约冻结（`freeze`）及结算结果（`student_cancelled`、`tutor_cancelled`、`completed`、`student_no_show`；缺少终态时为 `settle`）。`actor` 为操作人标识，后台发放使用管理员账号 ID。历史发放和预约流水的 `reason` 可以为空。三个 `delta` 字段表示本次操作的有符号变动量。
+付费课时流水的 `source` 包含 `payment`（到账发课）、`refund`（申请退款收回课时）、`restore`（退款失败恢复）。其他 `source` 区分后台发放（`admin_grant`）、命令行发放（`cli_grant`）、预约冻结（`freeze`）及结算结果（`student_cancelled`、`tutor_cancelled`、`completed`、`student_no_show`；缺少终态时为 `settle`）。`actor` 为操作人标识，后台发放使用管理员账号 ID。历史发放和预约流水的 `reason` 可以为空。三个 `delta` 字段表示本次操作的有符号变动量。
 
 两个接口对不属于学员的 ID 返回 `404`。部署 API 前先迁移至 `0016_lesson_credit_reason`。
