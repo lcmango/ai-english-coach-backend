@@ -12,6 +12,8 @@ services:
         condition: service_healthy
     environment:
       APP_NAME: ${APP_NAME:-Popcorn API}
+      PAY_KEY: ${PAY_KEY:-}
+      PAY_NOTIFY_SECRET: ${PAY_NOTIFY_SECRET:-}
       AUTH_CODE_SECRET: ${AUTH_CODE_SECRET:-}
       TEXTBOOK_API_BASE_URL: ${TEXTBOOK_API_BASE_URL:-}
       TEXTBOOK_API_KEY: ${TEXTBOOK_API_KEY:-}
