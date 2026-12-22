@@ -1,0 +1,126 @@
+# 导师入驻接口设计
+
+配套 [PostgreSQL 表结构](tutor-applications.sql)。以下路径均省略 /api/v1。申请人使用现有用户会话，后台使用 require_admin。写请求沿用 check_origin。私有响应设置 Cache-Control: no-store。
+
+## 接口及用途
+
+| 方法与路径 | 调用方及行为 | 成功响应 |
+| --- | --- | --- |
+| POST /tutor-applications/uploads | 登录用户上传单个文件，必传查询参数 kind | 200，见上传示例 |
+| POST /tutor-applications | 登录用户首次提交或驳回后完整重提 | 201，返回申请摘要 |
+| GET /tutor-applications/me | 登录用户查自己的最新申请，含回填资料及驳回原因 | 200，申请详情，无记录返回 null |
+| GET /tutor-applications/history | 登录用户分页查询本人历次申请 | 200，返回 items、total |
+| GET /tutor-applications/history/{id} | 登录用户查看本人指定申请 | 200，申请详情 |
+| GET /admin/tutor-applications | 管理员按申请人和状态分页，默认待审 | 200，返回 items、total |
+| GET /admin/tutor-applications/{id} | 管理员按申请 UUID 查看本次快照及附件 | 200，申请详情 |
+| POST /admin/tutor-applications/{id}/review | 管理员审核指定申请，禁止自审 | 200，返回更新后的申请摘要 |
+| PUT /admin/tutors/{id}/publication | 管理员上架或下架，传入 `{"is_published":true}` 或 false | 200，返回后台老师详情 |
+| GET /tutors/{tutor_id} | 扩展已有公开详情，只展示已上架档案 | 200，原有字段及新增公开字段 |
+
+## 通过后端上传附件
+
+`POST /api/v1/tutor-applications/uploads?kind=avatar` 使用登录 Cookie，Content-Type 设置为实际 MIME（例如 image/png）。请求体直接发送文件字节，不做 Base64 编码或表单封装。每个文件单独请求，上传成功后将响应的 key 填入申请对应字段。
+
+| kind | 允许的 MIME 类型 | 单文件上限 | 数量 |
+| --- | --- | --- | --- |
+| avatar | image/jpeg、image/png、image/webp | 5 MiB | 必填 1 张 |
+| certificate | image/jpeg、image/png、application/pdf | 10 MiB | 0～5 份 |
+| video | video/mp4、video/quicktime | 100 MiB | 0～1 个，30～120 秒 |
+
+响应示例
+
+```json
+{"key":"staging/verified/用户ID/avatar/32位随机十六进制串"}
+```
+
+1. 后端先验证登录会话，按用途限制类型和字节数，校验实际内容及视频时长后写入私有临时目录。浏览器不直接向 S3 上传。
+2. 提交时校验账号、文件用途及已验证目录，旧版直传临时键需要重新上传。驳回重提时可复用本人上次申请的同类正式附件。
+3. S3 在桶内复制到正式目录，避免视频重复经过服务器。临时目录需配置生命周期，正式目录不设自动过期，提交中断产生的无引用副本需另行核对清理。
+4. 桶保持私有。申请详情为本人或管理员生成 10 分钟有效的预览链接，过期重新查询。证书始终仅限这两类访问者。
+
+## 提交申请
+
+```json
+{
+  "real_name":"林晓",
+  "contact":"lin@example.com",
+  "nationality":"中国",
+  "time_zone":"Asia/Shanghai",
+  "education":"英语教育本科",
+  "english_level":"雅思 8 分",
+  "teaching_years":3,
+  "experience":"三年成人英语小班教学",
+  "name":"Lynn",
+  "bio":"我喜欢通过模拟会议帮你练习英语表达。",
+  "specialties":["business"],
+  "teaching_style":"情景对话与课后反馈",
+  "target_students":"希望提升会议表达的职场人士",
+  "languages":["中文","英语"],
+  "avatar_key":"staging/verified/用户ID/avatar/32位随机十六进制串",
+  "video_key":null,
+  "certificate_keys":[],
+  "agreement_version":"v1",
+  "agreement_accepted":true
+}
+```
+
+字段含义见 SQL 列注释。教学经历最多 4000 字，自我介绍最多 2000 字，教学风格和适合学员各最多 1000 字。图片最多 2500 万像素，视频画面最多 4096 × 2160 像素总量。除 video_key、certificate_keys 外均必填。字符串去除首尾空白后不能为空，数组元素去重且非空，时区使用 IANA 名称。擅长方向沿用前端编码，示例仅示意。协议必须明确勾选且版本有效，确认时间取提交时间。禁止传入账号、审核结果、定价及上架字段。
+
+申请摘要示例
+
+```json
+{
+  "id":"0d0316b7-9a2a-4916-8cbd-2d8038188988",
+  "status":"pending",
+  "submitted_at":"2026-12-22T02:00:00Z",
+  "reviewed_at":null,
+  "rejection_reason":null,
+  "tutor_id":null
+}
+```
+
+详情在摘要上增加 profile 和 previews。profile 与提交结构一致，文件键替换为正式键，省略 agreement_accepted，重提需重新勾选。previews 包含 avatar_url、video_url 和 certificate_urls，证书顺序与键一致。后台详情额外返回 user_id 和 reviewer_id。最新记录按 submitted_at、id 倒序取首条。
+
+## 我的申请记录
+
+`GET /api/v1/tutor-applications/history?page=1&page_size=20` 包含最新申请和历次重提记录，覆盖 pending、approved、rejected，按 submitted_at、id 倒序。page 默认 1，范围 1～2147483647，page_size 默认 20，范围 1～100。
+
+total 为本人申请总数，items 每项为上述摘要加 name、teaching_years，不含联系方式和附件。无记录时返回 `{"items":[],"total":0}`，超出末页时 items 为空，total 保持实际总数。
+
+用列表中的申请 UUID 请求 `GET /api/v1/tutor-applications/history/{id}`，返回结构与 /me 有记录时一致，展示该次提交的资料、预览链接及审核结果。查看历史不会改变重提规则，只有最近一次被驳回的申请可复用附件。
+
+未登录返回 401，分页参数或 UUID 格式错误返回 422。申请不存在或属于其他账号时统一返回 404。
+
+## 后台审核
+
+从后台详情获取 user_id，再请求 `GET /api/v1/admin/tutor-applications?user_id={user_id}&status=all&page=1&page_size=10` 查询该账号的全部申请（含当前记录）。用每项的 id 请求 `GET /api/v1/admin/tutor-applications/{id}` 查看当次资料和审核人。无匹配时 items 为空、total 为 0，非法 UUID 或状态返回 422。
+
+列表参数 status 支持 pending（默认）、approved、rejected、all（全部状态）。可选参数 user_id 为申请人账号 UUID，与状态同时生效，省略时查询所有申请人。page 从 1 开始，page_size 默认 20、最大 100。按提交时间和 ID 倒序，items 每项为摘要加 name、teaching_years，列表不返回附件及联系方式。
+
+通过请求
+
+```json
+{"decision":"approved"}
+```
+
+驳回请求
+
+```json
+{"decision":"rejected","rejection_reason":"请补充清晰的证书照片，当前图片无法辨认发证机构。"}
+```
+
+- 仅 pending 可审核。提交与审核均在事务内先锁申请人账号，审核再锁申请行并重新检查状态。已有导师档案或待审、已通过记录时禁止再次申请。驳回原因去空白后 1～500 字，通过时禁止填写。
+- 通过时在同一事务内创建 tutors，绑定原 user_id，复制 name、bio、specialties、avatar_key、video_key、teaching_style、target_students、languages。回写 tutor_id、审核人、时间和状态。失败全部回滚，账号绑定唯一冲突返回 409，禁止覆盖已有档案。
+- 原登录账号和学员数据保留。前端刷新账号信息获取 is_tutor。沿用现有默认值，暂不上架、单价为空、关闭购买。运营继续使用既有定价和上架接口，排期沿用原流程。
+- 驳回只记录审核决定，允许新建申请，保留原快照。旧申请 ID 不能审核新申请。
+
+## 公开档案与错误处理
+
+老师列表和详情的 avatar_url 优先使用头像键签名，旧档案沿用原 URL。详情增加 teaching_style、target_students、languages 和 video_url，缺失时语言返回空数组，其他新增字段返回 null。视频仅在详情签发 10 分钟链接，下架后停止签发，已签发链接到期失效。价格沿用 unit_amount（人民币分）。公开接口不返回申请表、对象键字段或证书链接。
+
+错误沿用 FastAPI detail。401 表示未登录，403 表示权限不足、来源不合法或自审，404 表示申请不存在或公开导师不可见，409 表示重复提交、重复审核、账号已绑定或协议版本过期，422 表示资料或文件校验失败，503 表示对象存储不可用。
+
+
+## 部署
+
+安装 requirements.txt 后运行 `alembic upgrade head`。使用现有 AWS 配置，存储桶保持私有，上传无需配置浏览器到 S3 的跨域 POST。服务账号需读写 staging/verified/ 和 tutor-applications/ 前缀。各层反向代理须允许至少 100 MiB 请求体并留足上传时间，后端需有可写的临时目录。前后端须同步发布。协议版本由 TUTOR_AGREEMENT_VERSION 设置，默认 v1，发布时与前端展示版本保持一致。
