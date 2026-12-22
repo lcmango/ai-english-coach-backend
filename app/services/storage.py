@@ -72,7 +72,7 @@ def pdf_filename(title: str) -> str:
 
 
 def signed(key: str, *, pdf_title: str | None = None, audio_title: str | None = None,
-           audio_download: bool = False) -> str:
+           audio_download: bool = False, expires_in: int = 3600) -> str:
     params = {"Bucket": get_settings().aws_s3_bucket, "Key": key}
     # 只覆盖本次请求的响应头，不改对象键和存储元数据。教材预览不传标题，沿用原响应头。
     if pdf_title is not None:
@@ -87,4 +87,4 @@ def signed(key: str, *, pdf_title: str | None = None, audio_title: str | None = 
         fallback = name if name.isascii() else "Listening.mp3"
         encoded = quote(name, safe="")
         params["ResponseContentDisposition"] = f"""{disposition}; filename="{fallback}"; filename*=UTF-8''{encoded}"""
-    return client().generate_presigned_url("get_object", Params=params, ExpiresIn=3600)
+    return client().generate_presigned_url("get_object", Params=params, ExpiresIn=expires_in)

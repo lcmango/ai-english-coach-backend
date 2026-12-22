@@ -9,3 +9,8 @@ argon2-cffi>=23.1,<27
 email-validator>=2,<3
 
 boto3>=1.35,<2
+
+# 导师入驻附件内容及视频时长校验
+av>=14,<19
+Pillow>=11,<14
+pypdf>=6,<8

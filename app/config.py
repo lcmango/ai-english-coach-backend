@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_name: str = "Popcorn API"
+    tutor_agreement_version: str = "v1"
     database_url: SecretStr | None = None
     auth_code_secret: SecretStr | None = None
     textbook_api_base_url: str = ""
