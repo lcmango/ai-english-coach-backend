@@ -1,16 +1,17 @@
 """教材会话及听力练习。客户端只传业务参数，用户身份、外部路径和密钥由后端决定。"""
 import hmac
 import json
+from datetime import datetime, timezone
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints, TypeAdapter
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.config import get_settings
@@ -147,6 +148,46 @@ class Exercise(BaseModel):
     answers: list[str] | None = None
 
 
+class ListeningSummary(BaseModel):
+    ticket: UUID
+    title: str | None
+    status: Literal["pending", "running", "succeeded", "failed"]
+    created_at: datetime
+
+
+class ListeningPage(BaseModel):
+    items: list[ListeningSummary]
+    total: int
+    page: int
+    page_size: int
+
+
+@router.get("/listenings", summary="分页查询本人听力生成历史")
+def listening_history(response: Response, db: Database, token: Token = None,
+                      page: Annotated[int, Query(ge=1)] = 1,
+                      page_size: Annotated[int, Query(ge=1, le=100)] = 10) -> ListeningPage:
+    response.headers["Cache-Control"] = "private, no-store"
+    # 总数和分页共用账号条件，避免通过 total 泄露其他用户的任务数量。
+    owner = Listening.user_id == require_user(db, token)
+    total = db.scalar(select(func.count()).select_from(Listening).where(owner))
+    # 只从本地 JSON 提取标题，未生成时为 NULL。题目、答案和原文不进入列表查询结果。
+    # 旧记录回填时间相同，用唯一 ID 固定同一时间内的顺序，避免跨页重复或遗漏。
+    rows = db.execute(
+        select(Listening.id, Listening.material["title"].as_string(), Listening.status, Listening.created_at)
+        .where(owner)
+        .order_by(Listening.created_at.desc(), Listening.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )
+    items = []
+    for ticket, title, status, created_at in rows:
+        # PostgreSQL 按会话时区返回时间，SQLite 的 UTC 默认值则不带时区。接口统一输出 UTC。
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        items.append(ListeningSummary(ticket=ticket, title=title, status=status,
+                                      created_at=created_at.astimezone(timezone.utc)))
+    return ListeningPage(items=items, total=total, page=page, page_size=page_size)
+
+
 @router.post("/listenings", status_code=202)
 def create_audio(body: AudioInput, request: Request, db: Database, token: Token = None):
     check_origin(request)
@@ -194,7 +235,12 @@ def result(body: Exercise, request: Request, response: Response, db: Database, t
     questions = data.get("questions") or []
     if body.answers is None:
         # 答案和逐句原文只在交卷后返回。零题时 [] 代表交卷，不能按真假值判断。
-        return {"status": row.status, "title": data["title"], "audio": signed(row.object_key),
+        # 新旧记录都在回听时用当前标题签名。缺少标题也传空串，让存储层使用默认音频文件名。
+        title = data.get("title") or ""
+        # 两个链接指向同一个已授权的对象，浏览器直接从 S3 下载，无需后端转发音频。
+        return {"status": row.status, "title": title,
+                "audio": signed(row.object_key, audio_title=title),
+                "audio_download": signed(row.object_key, audio_title=title, audio_download=True),
                 "questions": [{"question": q["question"], "options": q["options"]} for q in questions]}
     answers = body.answers
     if len(answers) != len(questions) or any(len(a) != 1 or not 0 <= ord(a) - 65 < len(q["options"])

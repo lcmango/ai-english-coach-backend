@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, Uuid
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
@@ -37,12 +37,19 @@ class Textbook(Base):
 class Listening(Base):
     """ticket 是本站记录 ID，查询、判分都必须再核对登录账号。"""
     __tablename__ = "listenings"
-    __table_args__ = {"comment": "用户听力生成任务，记录生成进度、音频存储位置和判分材料"}
+    __table_args__ = (
+        Index("ix_listenings_owner_created", "user_id", "created_at", "id"),
+        {"comment": "用户听力生成任务，记录生成进度、音频存储位置和判分材料"},
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4, comment="本站听力任务 ID，前端用作查询和交卷凭据 ticket")
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), comment="所属用户 ID，查询和判分时校验账号归属")
     job_id: Mapped[str] = mapped_column(String(128), unique=True, comment="外部听力任务唯一编号，用于查询生成进度")
     status: Mapped[str] = mapped_column(String(16), default="pending", comment="任务状态，pending 排队中，running 处理中，succeeded 已完成，failed 生成失败")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(),
+        comment="听力任务本地创建时间（UTC），迁移前记录统一使用迁移时间",
+    )
     next_poll: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, comment="下次允许轮询或重试转存的时间，任务结束后为空")
     object_key: Mapped[str | None] = mapped_column(Text, comment="听力 MP3 在私有 S3 桶中的对象键，转存成功后写入")
     material: Mapped[dict] = mapped_column(JSON, default=dict, comment="处理中保存进度和阶段，完成后保存标题、题目、答案、解析、原文及逐句时间信息")
