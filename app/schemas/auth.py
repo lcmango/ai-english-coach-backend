@@ -97,4 +97,12 @@ class CurrentUser(BaseModel):
     email: str | None = None
     username: str | None = None
     contact: ContactOutput | None = None
-    is_tutor: bool | None = None
+
+
+class SessionUser(CurrentUser):
+    """仅 /auth/me 返回身份及申请状态，登录和资料更新响应保持不变。"""
+
+    is_tutor: bool = Field(description="是否已绑定导师档案，独立于申请历史")
+    tutor_application_status: Literal["pending", "approved", "rejected"] | None = Field(
+        description="最新一次入驻申请状态，未提交过申请时为 null",
+    )

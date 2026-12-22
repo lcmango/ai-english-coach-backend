@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.tutor import Tutor
-from app.schemas.tutor import TutorSummary
+from app.schemas.tutor import PublicTutorDetail, TutorSummary
+from app.services.tutor_files import preview
 
 router = APIRouter(prefix="/api/v1/tutors", tags=["老师"])
 
@@ -22,8 +23,10 @@ def list_tutors(db: Annotated[Session, Depends(get_db)]) -> list[TutorSummary]:
 
 
 @router.get("/{tutor_id}", summary="查询已上架的老师详情")
-def tutor_detail(tutor_id: UUID, db: Annotated[Session, Depends(get_db)]) -> TutorSummary:
+def tutor_detail(tutor_id: UUID, db: Annotated[Session, Depends(get_db)]) -> PublicTutorDetail:
     tutor = db.scalar(select(Tutor).where(Tutor.id == tutor_id, Tutor.is_published.is_(True)))
     if tutor is None:
         raise HTTPException(404, "老师不存在")
-    return TutorSummary.model_validate(tutor)
+    result = PublicTutorDetail.model_validate(tutor)
+    result.video_url = preview(tutor.video_key)
+    return result

@@ -8,10 +8,10 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.database import get_db
-from app.models.tutor import Tutor
+from app.models.tutor import Tutor, TutorApplication
 from app.schemas.auth import (
     CodeLogin, CodeSent, ContactInput, ContactOutput, CurrentUser, PasswordChange, PasswordLogin,
-    PhoneRequest, ProfilePatch, Register,
+    PhoneRequest, ProfilePatch, Register, SessionUser,
 )
 from app.services import auth, password_auth
 from app.services.sms import deliver_code
@@ -109,13 +109,19 @@ def password_login(payload: PasswordLogin, request: Request, response: Response,
     return password_auth.account(db, user_id)
 
 
-@router.get("/me", response_model_exclude_none=True)
-def me(response: Response, db: Database, token: Token = None) -> CurrentUser:
+@router.get("/me", response_model_exclude_unset=True)
+def me(response: Response, db: Database, token: Token = None) -> SessionUser:
     response.headers["Cache-Control"] = "no-store"
     user_id = require_user(db, token)
     account = password_auth.account(db, user_id)
-    account.is_tutor = db.scalar(select(Tutor.id).where(Tutor.user_id == user_id)) is not None
-    return account
+    # 同一条查询读取绑定和最新申请，避免审核提交时读到两个不同的状态。
+    # 运营手工绑定的导师可能没有申请历史，权限始终以档案绑定为准。
+    bound = select(Tutor.id).where(Tutor.user_id == user_id).exists()
+    latest = (select(TutorApplication.status).where(TutorApplication.user_id == user_id)
+              .order_by(TutorApplication.submitted_at.desc(), TutorApplication.id.desc()).limit(1))
+    is_tutor, status = db.execute(select(bound, latest.scalar_subquery())).one()
+    # 保持旧接口省略空联系方式的行为，未申请时显式返回 null。
+    return SessionUser(**account.model_dump(exclude_none=True), is_tutor=is_tutor, tutor_application_status=status)
 
 
 @router.put("/me/contact")

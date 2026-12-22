@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, StrictBool
 from sqlalchemy import case, func, literal, select, union_all
 from sqlalchemy.orm import aliased
 
@@ -11,7 +11,7 @@ from app.models.trial import TrialSlot
 from app.models.tutor import Tutor
 from app.routers.admin_auth import ADMIN_PATH, require_admin
 from app.routers.auth import Database, check_origin
-from app.schemas.tutor import TutorPricing
+from app.schemas.tutor import TutorPricing, TutorWithAvatar
 from app.services.auth import now_utc
 from app.services.schedule import BOOKING_WINDOW, LESSON_DURATION, SCHEDULE_CELL, TRIAL_DURATION, tutor_is_occupied
 
@@ -25,12 +25,11 @@ Page = Annotated[int, Query(ge=1, le=2_147_483_647)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
 
 
-class TutorItem(TutorPricing):
+class TutorItem(TutorWithAvatar):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     name: str
-    avatar_url: str | None
     is_published: bool
 
 
@@ -98,6 +97,24 @@ def update_pricing(id: UUID, data: TutorPricing, request: Request, db: Database)
         raise HTTPException(404, "老师不存在")
     tutor.unit_amount = data.unit_amount
     tutor.purchase_enabled = data.purchase_enabled
+    db.commit()
+    return TutorDetail.model_validate(tutor)
+
+
+class Publication(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    is_published: StrictBool
+
+
+@router.put("/{id}/publication", summary="上架或下架老师档案")
+def publish(id: UUID, data: Publication, request: Request, response: Response, db: Database) -> TutorDetail:
+    check_origin(request)
+    response.headers["Cache-Control"] = "no-store"
+    tutor = db.get(Tutor, id, with_for_update=True)
+    if tutor is None:
+        raise HTTPException(404, "老师不存在")
+    # 上架只控制公开展示，是否可购买仍由单价和购买开关决定。
+    tutor.is_published = data.is_published
     db.commit()
     return TutorDetail.model_validate(tutor)
 

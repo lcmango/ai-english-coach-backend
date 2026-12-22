@@ -17,13 +17,34 @@ class TutorPricing(BaseModel):
         return self
 
 
-class TutorSummary(TutorPricing):
+class TutorWithAvatar(TutorPricing):
+    """新档案按需签发头像地址，保留旧档案已有的外部地址。"""
+
+    avatar_url: str | None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def resolve_avatar(cls, source, handler):
+        result = handler(source)
+        if getattr(source, "avatar_key", None):
+            from app.services.tutor_files import preview
+            result.avatar_url = preview(source.avatar_key)
+        return result
+
+
+class TutorSummary(TutorWithAvatar):
     """老师列表公开展示的档案字段。"""
 
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
     name: str
-    avatar_url: str | None
     bio: str | None
     specialties: list[str] = Field(description="擅长方向的标签编码，由前端翻译")
+
+
+class PublicTutorDetail(TutorSummary):
+    teaching_style: str | None = Field(description="教学风格")
+    target_students: str | None = Field(description="适合学员")
+    languages: list[str] = Field(description="授课语言")
+    video_url: str | None = Field(None, description="介绍视频播放地址，有效期十分钟")
