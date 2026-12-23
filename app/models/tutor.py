@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import ARRAY, CheckConstraint, DateTime, ForeignKey, Index, String, SmallInteger, Text, UniqueConstraint, Uuid, false, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
@@ -53,6 +54,15 @@ class Tutor(Base):
     )
 
 
+class TutorApplicationDraft(Base):
+    __tablename__ = "tutor_application_drafts"
+    __table_args__ = {"comment": "本人未提交的入驻资料，每个账号一份"}
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    profile: Mapped[dict] = mapped_column(JSONB)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class TutorApplication(Base):
     """每次提交独立保存，审核只更新决定和关联档案。"""
 
@@ -63,9 +73,11 @@ class TutorApplication(Base):
         CheckConstraint("cardinality(languages) BETWEEN 1 AND 10"),
         CheckConstraint("cardinality(certificate_keys) <= 5"),
         CheckConstraint("""
-        (status = 'pending' AND reviewer_id IS NULL AND reviewed_at IS NULL
+        (((status = 'pending' AND withdrawn_at IS NULL)
+            OR (status = 'withdrawn' AND withdrawn_at IS NOT NULL AND withdrawn_at >= submitted_at))
+            AND notification_read_at IS NULL AND reviewer_id IS NULL AND reviewed_at IS NULL
             AND rejection_reason IS NULL AND tutor_id IS NULL)
-        OR (reviewer_id IS NOT NULL AND reviewer_id <> user_id
+        OR (withdrawn_at IS NULL AND reviewer_id IS NOT NULL AND reviewer_id <> user_id
             AND reviewed_at IS NOT NULL AND reviewed_at >= submitted_at AND (
                 (status = 'approved' AND tutor_id IS NOT NULL AND rejection_reason IS NULL)
                 OR (status = 'rejected' AND tutor_id IS NULL AND rejection_reason IS NOT NULL
@@ -86,7 +98,7 @@ class TutorApplication(Base):
         ForeignKey("users.id"), comment="申请人登录账号，取自当前会话",
     )
     status: Mapped[str] = mapped_column(
-        String(16), server_default="pending", comment="pending 待审核，approved 已通过，rejected 已驳回",
+        String(16), server_default="pending", comment="pending 待审核，approved 已通过，rejected 已驳回，withdrawn 已撤回",
     )
     real_name: Mapped[str] = mapped_column(
         String(100), comment="真实姓名，仅审核使用",
@@ -147,6 +159,10 @@ class TutorApplication(Base):
     )
     reviewer_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("users.id"), comment="执行审核的管理员账号，保留历史归属",
+    )
+    withdrawn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment="申请人撤回时间")
+    notification_read_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), comment="申请人确认审核通知的时间",
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="审核决定生效时间，待审为空",

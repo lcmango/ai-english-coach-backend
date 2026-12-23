@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +10,8 @@ class Settings(BaseSettings):
 
     app_name: str = "Popcorn API"
     tutor_agreement_version: str = "v1"
+    tutor_submission_interval_seconds: int = Field(60, ge=1)
+    tutor_submission_daily_limit: int = Field(5, ge=1)
     database_url: SecretStr | None = None
     auth_code_secret: SecretStr | None = None
     textbook_api_base_url: str = ""

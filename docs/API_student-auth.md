@@ -214,4 +214,4 @@ const user = await authRequest<CurrentUser>('/password/login', 'POST', {
 
 ### 导师入口与申请状态
 
-`GET /api/v1/auth/me` 返回 `is_tutor` 和 `tutor_application_status`。已绑定导师档案的账号直接进入排课工作台，包括没有申请记录的历史导师。最新申请状态为 `null`（未申请）、`pending`（审核中）、`rejected`（可修改重提）或 `approved`（已通过）。审核通过与档案绑定在同一事务提交。申请状态仅用于展示，导师权限以档案绑定为准。
+`GET /api/v1/auth/me` 返回 `is_tutor` 和 `tutor_application_status`。已绑定导师档案的账号直接进入排课工作台，包括没有申请记录的历史导师。最新申请状态为 `null`（未申请）、`pending`（审核中）、`withdrawn`（已撤回）、`rejected`（已驳回，两者均可修改重提）或 `approved`（已通过）。审核通过与档案绑定在同一事务提交。申请状态仅用于展示，导师权限以档案绑定为准。

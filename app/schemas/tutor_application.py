@@ -4,9 +4,9 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, create_model, field_validator, model_validator
 
-Status = Literal["pending", "approved", "rejected"]
+Status = Literal["pending", "approved", "rejected", "withdrawn"]
 Tag = Annotated[str, StringConstraints(min_length=1, max_length=50)]
 Key = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 
@@ -59,6 +59,14 @@ class Profile(Input):
         return list(dict.fromkeys(values))
 
 
+# 只放宽字段是否必填，沿用正式资料的长度、时区和列表校验。
+# 保存时排除未提供的字段，协议同意只在正式提交时接收。
+Draft = create_model(
+    "Draft", __base__=Profile,
+    **{name: (field.rebuild_annotation(), None) for name, field in Profile.model_fields.items()},
+)
+
+
 class Submission(Profile):
     agreement_accepted: StrictBool = Field(description="每次提交均须重新确认入驻协议")
 
@@ -86,6 +94,7 @@ class Summary(BaseModel):
     id: UUID
     status: Status
     submitted_at: datetime
+    withdrawn_at: datetime | None
     reviewed_at: datetime | None
     rejection_reason: str | None
     tutor_id: UUID | None

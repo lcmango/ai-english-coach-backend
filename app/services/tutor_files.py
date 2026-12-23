@@ -100,13 +100,19 @@ def validate_content(file, mime: str):
         raise HTTPException(422, "文件内容无效，介绍视频须为 30～120 秒") from exc
 
 
-def archive(user_id: UUID, kind: FileKind, key: str, reusable: list[str]) -> str:
-    # 正式键只能复用最近一次驳回的同类附件。新上传必须属于本人且用途一致，
+def validate_key(user_id: UUID, kind: FileKind, key: str, reusable: list[str]) -> None:
+    # 正式键只能复用最近一次驳回或撤回的同类附件。新上传必须属于本人且用途一致，
     # 旧版浏览器直传的 staging 键未经后端校验，不能直接归档。
     if key in reusable:
-        return key
+        return
     if not re.fullmatch(rf"staging/verified/{user_id}/{kind}/[0-9a-f]{{32}}", key):
         raise HTTPException(422, "文件不属于当前用户、用途不符或已过期，请重新上传")
+
+
+def archive(user_id: UUID, kind: FileKind, key: str, reusable: list[str]) -> str:
+    validate_key(user_id, kind, key, reusable)
+    if key in reusable:
+        return key
     bucket = get_settings().aws_s3_bucket
     target = f"tutor-applications/{user_id}/{kind}/{uuid4().hex}"
     # 同桶复制不再下载、上传整段视频。申请只引用正式键，清理临时目录不影响审核。

@@ -1,4 +1,4 @@
--- PostgreSQL 结构参考，基于 0023。部署使用 Alembic 0024，不要重复执行本脚本。
+-- PostgreSQL 结构参考，基于 0023。部署使用 Alembic 0025，不要重复执行本脚本。
 BEGIN;
 
 CREATE TABLE tutor_applications (
@@ -28,10 +28,14 @@ CREATE TABLE tutor_applications (
     reviewed_at timestamptz,
     rejection_reason text,
     tutor_id uuid UNIQUE REFERENCES tutors(id),
+    withdrawn_at timestamptz,
+    notification_read_at timestamptz,
     CONSTRAINT ck_application_review CHECK (
-        (status = 'pending' AND reviewer_id IS NULL AND reviewed_at IS NULL
+        (((status = 'pending' AND withdrawn_at IS NULL)
+            OR (status = 'withdrawn' AND withdrawn_at IS NOT NULL AND withdrawn_at >= submitted_at))
+            AND notification_read_at IS NULL AND reviewer_id IS NULL AND reviewed_at IS NULL
             AND rejection_reason IS NULL AND tutor_id IS NULL)
-        OR (reviewer_id IS NOT NULL AND reviewer_id <> user_id
+        OR (withdrawn_at IS NULL AND reviewer_id IS NOT NULL AND reviewer_id <> user_id
             AND reviewed_at IS NOT NULL AND reviewed_at >= submitted_at AND (
                 (status = 'approved' AND tutor_id IS NOT NULL AND rejection_reason IS NULL)
                 OR (status = 'rejected' AND tutor_id IS NULL AND rejection_reason IS NOT NULL
@@ -49,7 +53,16 @@ CREATE INDEX ix_tutor_application_queue ON tutor_applications (status, submitted
 COMMENT ON TABLE tutor_applications IS '导师入驻申请及审核快照，每次提交一行，驳回重提新增记录';
 COMMENT ON COLUMN tutor_applications.id IS '申请 ID，服务端生成 UUID';
 COMMENT ON COLUMN tutor_applications.user_id IS '申请人登录账号，取自当前会话';
-COMMENT ON COLUMN tutor_applications.status IS 'pending 待审核，approved 已通过，rejected 已驳回';
+COMMENT ON COLUMN tutor_applications.withdrawn_at IS '申请人撤回时间';
+COMMENT ON COLUMN tutor_applications.notification_read_at IS '申请人确认审核通知的时间';
+COMMENT ON COLUMN tutor_applications.status IS 'pending 待审核，approved 已通过，rejected 已驳回，withdrawn 已撤回';
+
+CREATE TABLE tutor_application_drafts (
+    user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    profile jsonb NOT NULL,
+    updated_at timestamptz NOT NULL
+);
+COMMENT ON TABLE tutor_application_drafts IS '本人未提交的入驻资料，每个账号一份';
 COMMENT ON COLUMN tutor_applications.real_name IS '真实姓名，仅审核使用';
 COMMENT ON COLUMN tutor_applications.contact IS '联系电话或邮箱，仅审核使用';
 COMMENT ON COLUMN tutor_applications.nationality IS '国籍，仅审核使用';

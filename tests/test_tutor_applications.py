@@ -1,9 +1,10 @@
 """入驻规则及附件验证。设置独立的 TUTOR_TEST_DATABASE_URL 时额外验证 PostgreSQL 事务。"""
 import asyncio
 import os
+from datetime import timedelta
 from io import BytesIO
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import av
@@ -20,7 +21,7 @@ from app.routers import auth, tutor_applications as routes
 from app.routers.admin_auth import AdminAccount
 from app.routers.admin_tutors import Publication, publish
 from app.routers.tutor import tutor_detail
-from app.schemas.tutor_application import Review, Submission
+from app.schemas.tutor_application import Draft, Review, Submission
 from app.services import tutor_files
 from app.services.auth import now_utc
 
@@ -33,6 +34,34 @@ DATA = dict(
 
 
 class ApplicationTests(TestCase):
+    def test_partial_draft(self):
+        user = uuid4()
+        draft = Draft(name=" Lynn ", languages=["英语", "英语"])
+        self.assertEqual(routes.prepare_files(user, draft, None, archive=False),
+                         {"name": "Lynn", "languages": ["英语"]})
+        for fields in ({"status": "approved"}, {"agreement_accepted": True}, {"time_zone": "invalid"},
+                       {"teaching_years": -1}, {"bio": "x" * 2001}):
+            with self.assertRaises(ValidationError):
+                Draft(**fields)
+        with self.assertRaises(HTTPException):
+            routes.prepare_files(user, Draft(avatar_key="someone-else"), None, archive=False)
+
+    @patch.object(routes, "now_utc")
+    def test_submission_limits(self, clock):
+        now = clock.return_value = now_utc()
+        settings = Settings(_env_file=None, tutor_submission_daily_limit=2, tutor_submission_interval_seconds=60)
+        db = Mock()
+        for ages, wait in (([], 0), ([60], 0), ([59.1], 1), ([1, 100], 86300), ([10, 86399], 50)):
+            with self.subTest(ages=ages):
+                db.scalars.return_value.all.return_value = [now - timedelta(seconds=s) for s in ages]
+                if not wait:
+                    self.assertEqual(routes.check_limit(db, uuid4(), settings), now)
+                    continue
+                with self.assertRaises(HTTPException) as error:
+                    routes.check_limit(db, uuid4(), settings)
+                self.assertEqual(error.exception.status_code, 429)
+                self.assertEqual(error.exception.headers["Retry-After"], str(wait))
+
     def test_submission_validation(self):
         for change in ({"agreement_accepted": False}, {"agreement_accepted": 1}, {"name": " "},
                        {"time_zone": "Invalid/Zone"}, {"status": "approved"}, {"specialties": []}):
@@ -118,6 +147,49 @@ class ApplicationTests(TestCase):
 
 @skipUnless(os.environ.get("TUTOR_TEST_DATABASE_URL"), "需要已迁移的独立 PostgreSQL 测试库")
 class ApplicationDatabaseTests(TestCase):
+    @patch.object(tutor_files, "archive", return_value="private/avatar")
+    @patch.object(routes, "require_user")
+    def test_withdraw_cycle(self, require_user, archive):
+        engine = create_engine(os.environ["TUTOR_TEST_DATABASE_URL"])
+        self.addCleanup(engine.dispose)
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            with Session(connection, expire_on_commit=False, join_transaction_mode="create_savepoint") as db:
+                user, admin = uuid4(), uuid4()
+                db.add_all([User(id=id, created_at=now_utc()) for id in (user, admin)])
+                db.commit()
+                account = AdminAccount(id=admin, username="admin", role="admin")
+                settings = Settings(_env_file=None, tutor_submission_daily_limit=1)
+                data = Submission(**DATA)
+                require_user.return_value = user
+                first = routes.submit(data, db, settings)
+                require_user.return_value = admin
+                with self.assertRaises(HTTPException) as denied:
+                    routes.withdraw(first.id, db)
+                self.assertEqual(denied.exception.status_code, 404)
+                require_user.return_value = user
+                result = routes.withdraw(first.id, db)
+                self.assertEqual(result.status, "withdrawn")
+                self.assertIsNotNone(result.withdrawn_at)
+                self.assertIsNone(result.reviewed_at)
+                self.assertEqual(routes.notifications(db), [])
+                self.assertEqual(routes.applications(db, account, user_id=user).total, 0)
+                with self.assertRaises(HTTPException):
+                    routes.review(first.id, Review(decision="approved"), db, account)
+                with self.assertRaises(HTTPException):
+                    routes.withdraw(first.id, db)
+                routes.save_draft(Draft(avatar_key="private/avatar"), db)
+                with self.assertRaises(HTTPException) as limited:
+                    routes.submit(data, db, settings)
+                self.assertEqual(limited.exception.status_code, 429)
+                self.assertIsNotNone(routes.get_draft(db))
+                with patch.object(routes, "now_utc", return_value=result.submitted_at + timedelta(days=1)):
+                    second = routes.submit(data, db, settings)
+                self.assertNotEqual(first.id, second.id)
+                self.assertEqual(routes.history(db).total, 2)
+                self.assertIsNone(routes.get_draft(db))
+            transaction.rollback()
+
     @patch.object(tutor_files, "preview", side_effect=lambda key: "signed" if key else None)
     @patch.object(tutor_files, "archive", return_value="private/avatar")
     @patch.object(routes, "require_user")
@@ -144,8 +216,14 @@ class ApplicationDatabaseTests(TestCase):
                     self.assertNotIn("phone", account)
 
                 check_session(None)
+                routes.save_draft(Draft(name="Lynn"), db)
+                self.assertEqual(routes.get_draft(db).name, "Lynn")
+                self.assertEqual(routes.history(db).total, 0)
                 first = routes.submit(data, db, settings)
                 check_session("pending")
+                self.assertIsNone(routes.get_draft(db))
+                with self.assertRaises(HTTPException):
+                    routes.save_draft(Draft(name="Edit"), db)
                 self.assertEqual(routes.applications(db, account).items[0].id, first.id)
                 with self.assertRaises(HTTPException) as duplicate:
                     routes.submit(data, db, settings)
@@ -157,9 +235,26 @@ class ApplicationDatabaseTests(TestCase):
                 routes.review(first.id, Review(decision="rejected", rejection_reason="补资料"), db, account)
                 self.assertEqual(routes.mine(db).rejection_reason, "补资料")
                 check_session("rejected")
-                second = routes.submit(data, db, settings)
+                self.assertEqual([n.id for n in routes.notifications(db)], [first.id])
+                require_user.return_value = admin
+                with self.assertRaises(HTTPException):
+                    routes.mark_read(first.id, db)
+                require_user.return_value = user
+                routes.mark_read(first.id, db)
+                routes.mark_read(first.id, db)
+                self.assertEqual(routes.notifications(db), [])
+                with self.assertRaises(HTTPException) as limited:
+                    routes.submit(data, db, settings)
+                self.assertEqual(limited.exception.status_code, 429)
+                # 在测试中推进业务时间，避免真实等待限流窗口。
+                with patch.object(routes, "now_utc", return_value=now_utc() + timedelta(minutes=2)):
+                    second = routes.submit(data, db, settings)
                 check_session("pending")
-                result = routes.review(second.id, approve, db, account)
+                with patch.object(routes, "now_utc", return_value=now_utc() + timedelta(minutes=3)):
+                    result = routes.review(second.id, approve, db, account)
+                self.assertEqual(routes.notifications(db)[0].status, "approved")
+                with self.assertRaises(HTTPException):
+                    routes.withdraw(second.id, db)
                 check_session("approved", True)
                 self.assertEqual(db.get(TutorApplication, first.id).status, "rejected")
                 self.assertEqual(routes.history(db, page_size=1).items[0].id, second.id)

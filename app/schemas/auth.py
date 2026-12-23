@@ -1,9 +1,10 @@
 import re
+from typing import Annotated, Literal
 from uuid import UUID
 
-from typing import Annotated, Literal
-
 from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, EmailStr, Field, SecretStr, TypeAdapter, field_validator, model_validator
+
+from app.schemas.tutor_application import Status as ApplicationStatus
 
 
 class PhoneRequest(BaseModel):
@@ -103,6 +104,6 @@ class SessionUser(CurrentUser):
     """仅 /auth/me 返回身份及申请状态，登录和资料更新响应保持不变。"""
 
     is_tutor: bool = Field(description="是否已绑定导师档案，独立于申请历史")
-    tutor_application_status: Literal["pending", "approved", "rejected"] | None = Field(
+    tutor_application_status: ApplicationStatus | None = Field(
         description="最新一次入驻申请状态，未提交过申请时为 null",
     )
